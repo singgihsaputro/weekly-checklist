@@ -4,11 +4,5 @@
       "source": "/api/(.*)",
       "destination": "/api"
     }
-  ],
-  "crons": [
-    {
-      "path": "/api/cron/daily-report",
-      "schedule": "0 14 * * *"
-    }
   ]
 }
