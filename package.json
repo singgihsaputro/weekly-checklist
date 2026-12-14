@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "node server.js & vite",
     "build": "vite build",
-    "start": "NODE_ENV=production node server.js"
+    "start": "NODE_ENV=production node server.js",
+    "test": "node test_api.mjs"
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",

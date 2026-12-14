@@ -17,6 +17,7 @@ and the cache invalidation would be real work for nothing.
 ```bash
 npm install
 npm run dev        # vite on :5173, api on :3001
+npm test           # API smoke test, with Google and Telegram stubbed locally
 ```
 
 ## Production (single process, serves built frontend + API)
@@ -285,6 +286,19 @@ a prayer cannot be `done`.
 Both `ontime` and `masjid` count as on time in the stats; `masjid` is also counted
 on its own.
 
+`notes` — Telegram notes:
+
+| column | meaning |
+|---|---|
+| `email` | author's app account |
+| `text` | note text, maximum 3500 characters at the bot boundary |
+| `shared` | 0 = private to the author, 1 = visible to both accounts |
+| `created_at` | ISO timestamp in UTC |
+| `telegram_update_id` | unique Telegram update that created it, making saves idempotent |
+
+`telegram_updates` records processed webhook update ids, so a Telegram redelivery
+is acknowledged once rather than answered twice.
+
 ### Migrations
 
 Prayers used to live in their own `sholat` table, one row per prayer, and before
@@ -434,6 +448,80 @@ want to *do*.
 It is built from tables and inline styles, because Gmail strips `<style>` blocks
 and renders neither flexbox nor grid. Nothing depends on images loading — the logo
 is decorative and the layout holds without it.
+
+## Telegram notes bot
+
+The app can also receive notes through a Telegram bot. Telegram is the interface —
+there is deliberately no browser notes UI yet — while the notes live in the same
+Turso/SQLite database as the checklist.
+
+A plain message saves a private note. Commands are Indonesian-first, with the
+usual English aliases also accepted:
+
+| Telegram input | What it does |
+|---|---|
+| any plain text | saves it as a private note |
+| `/catat <teks>` or `/note <teks>` | saves a private note |
+| `/bagikan <teks>` or `/share <teks>` | saves a shared note |
+| `/catatan [jumlah]` or `/notes [n]` | lists recent visible notes, default 10, maximum 15 |
+| `/cari <kata>` or `/find <word>` | searches visible notes |
+| `/lihat <id>` or `/get <id>` | shows one complete note |
+| `/hapus <id>` or `/delete <id>` | deletes one of your own notes |
+| `/whoami` | shows the Telegram user id and linked account |
+| `/bantuan` or `/help` | shows the command help |
+
+A private note is visible only to its author. A shared note is visible to both
+linked accounts, but only its author can delete it. Search is a simple
+case-insensitive substring search, not AI semantic search, so it has no extra
+AI cost. The bot answers in private chats only.
+
+### Setting up Telegram
+
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and
+   copy the token it gives you. Treat that token like a password.
+
+2. Generate a webhook secret — `openssl rand -hex 32` is fine — then set these
+   environment variables in Vercel:
+
+   | Variable | Why |
+   |---|---|
+   | `TELEGRAM_BOT_TOKEN` | BotFather's token |
+   | `TELEGRAM_WEBHOOK_SECRET` | proves webhook posts really came from Telegram |
+   | `TELEGRAM_USERS` | numeric Telegram ids mapped to the two Google account emails; empty on the first deploy |
+
+   `TELEGRAM_USERS` looks like this, with no spaces required:
+
+   ```
+   123456789:singgih.rochmad@gmail.com,987654321:titis.ekaaprilia@gmail.com
+   ```
+
+3. Deploy once with `TELEGRAM_USERS` empty, then register the webhook. Replace
+   the bracketed secrets and, if needed, the app URL:
+
+   ```bash
+   curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" \
+     --data-urlencode "url=https://weekly-checklist-xnk2.vercel.app/api/telegram/webhook" \
+     --data-urlencode "secret_token=<WEBHOOK_SECRET>" \
+     --data-urlencode 'allowed_updates=["message"]' \
+     -d drop_pending_updates=true
+   ```
+
+   Telegram documents the secret header in
+   [`setWebhook`](https://core.telegram.org/bots/api/methods/setwebhook); the
+   server rejects posts without it. Use `getWebhookInfo` against the same bot
+   API if you need to check the registration.
+
+4. Each person opens a private chat with the bot and sends `/whoami`. Before an
+   account is linked, the bot answers only with that person's numeric Telegram
+   user id. Put those ids in `TELEGRAM_USERS`, redeploy, and the bot is ready.
+
+The Telegram Bot API itself is free, including proactive bot messages after a
+user has started the bot. This usage is also far below the current Vercel Hobby
+and Turso free-tier limits.
+
+Redelivery is expected in webhook systems. The server records processed Telegram
+`update_id`s, and note rows also carry the update id, so a repeated webhook can
+neither duplicate a note nor repeat its confirmation.
 
 ## Weekly notes
 
