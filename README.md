@@ -623,9 +623,20 @@ only serves this family, along with their own Telegram ID — which is also how 
 find the IDs for the list. Their messages and button taps change nothing.
 
 It works in a family group too. There it answers only what is addressed to it — a
-/command, an @mention or a reply to one of its messages — and ignores the chat
-around it. With BotFather's privacy mode on (the default) Telegram only delivers
-those anyway.
+/command, a mention of its own @username anywhere in the message, or a reply to one
+of its messages — and ignores the chat around it, without reading or storing it. A
+mention of someone else (`@BuTitis ayo makan`) or another bot's command is not for it.
+
+**Free text needs privacy mode off.** With BotFather's privacy mode on (the default),
+Telegram sends a bot only its /commands and replies to its own messages; a plain
+`@SingFamsAssistantBot catat …` was observed not to arrive, while `/daftar` did. To
+have mentions reach it, in @BotFather send `/setprivacy`, pick the bot and choose
+**Disable**, then remove the bot from the group and add it again (the setting only
+applies to groups it joins afterwards). Making the bot an admin of the group works
+too. Either way it is sent every message in the group and answers only the ones
+above. The Worker's log has a line per group message it was sent —
+`telegram group message …: for the bot` or `not for the bot` — so a message that
+leaves no line never arrived.
 
 ### Setting it up
 

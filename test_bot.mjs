@@ -109,7 +109,9 @@ const telegram = createServer((req, res) => {
       failNext = null
       return res.end(JSON.stringify({ ok: false, description: 'Forbidden: bot was blocked by the user' }))
     }
-    res.end(JSON.stringify({ ok: true, result: { message_id: calls.length } }))
+    const result =
+      method === 'getMe' ? { id: 4242, is_bot: true, username: 'SingFamsBot' } : { message_id: calls.length }
+    res.end(JSON.stringify({ ok: true, result }))
   })
 })
 await new Promise((r) => telegram.listen(3396, r))
@@ -121,7 +123,7 @@ Object.assign(process.env, {
   APP_TZ: 'Asia/Jakarta',
   SESSION_SECRET: 'test-secret-not-a-real-one',
   CRON_SECRET: 'test-cron-secret',
-  TELEGRAM_BOT_TOKEN: 'test-token',
+  TELEGRAM_BOT_TOKEN: '4242:test-token', // a real token starts with the bot's own id
   TELEGRAM_WEBHOOK_SECRET: 'test-hook-secret',
   TELEGRAM_USERS: '111:Pak Singgih,222:Bu Titis',
   TELEGRAM_API: 'http://127.0.0.1:3396',
@@ -350,6 +352,44 @@ try {
 
   r = await say(undefined, { extra: { sticker: { file_id: 'x' } } })
   assert.match(r.text, /baru bisa membaca pesan teks/)
+
+  // In a group the bot may be sent every message (admin, or privacy mode off):
+  // it answers only what is for it, and does not even note the others.
+  before = calls.length
+  const quiet = [
+    ['@BuTitis ayo makan di luar', 'a mention of someone else'],
+    ['/daftar@BotLain', "another bot's command"],
+    ['/start', 'a command that names no bot is still for every bot, so this one answers'],
+  ]
+  assert.equal(await say(quiet[0][0], { chat: group }), null, quiet[0][1])
+  assert.equal(await say(quiet[1][0], { chat: group }), null, quiet[1][1])
+  assert.match((await say(quiet[2][0], { chat: group })).text, /Asisten Rumah Tangga/, quiet[2][1])
+  assert.equal(
+    await say('katanya @SingFamsBotKu bagus', { chat: group }),
+    null,
+    'a longer username that merely starts with the bot name is not the bot'
+  )
+  assert.equal(await say('minta tolong', { chat: group, extra: { reply_to_message: { from: { id: 111, is_bot: false } } } }), null, 'a reply to a person')
+  assert.equal(
+    await say('daftar', { chat: group, extra: { reply_to_message: { from: { id: 999, is_bot: true, username: 'BotLain' } } } }),
+    null,
+    "a reply to another bot's message"
+  )
+  assert.match(
+    (await say('daftar', { chat: group, extra: { reply_to_message: { from: { id: 4242, is_bot: true, username: 'SingFamsBot' } } } })).text,
+    /Belanja Akhir Tahun/,
+    "a reply to this bot's message is for it"
+  )
+
+  r = await say('tolong @SingFamsBot  daftar ya', { chat: group })
+  assert.match(r.text, /Belanja Akhir Tahun/, 'a mention anywhere in the message, in any case, is read without it')
+  assert.match((await say('@singfamsbot daftar', { chat: group })).text, /Belanja Akhir Tahun/, 'in any case')
+  assert.equal(
+    calls.slice(before).filter((c) => c.method === 'getMe').length,
+    0,
+    "the bot's own name was asked for once, not for every message"
+  )
+  assert.equal(calls.filter((c) => c.method === 'getMe').length, 1)
 
   // a list pasted under a line about it, as people write them in a group
   r = await say(

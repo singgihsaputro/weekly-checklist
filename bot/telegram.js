@@ -6,6 +6,9 @@ import { press, recapData, run } from './commands.js'
 import { COMMANDS, monthlyRecap } from './messages.js'
 import { lastDayOfMonth, parseUsers } from './parse.js'
 
+// token -> the bot's @username, from getMe; kept for as long as the Worker is warm
+const usernames = new Map()
+
 const markup = (keyboard) =>
   keyboard?.length
     ? { reply_markup: { inline_keyboard: keyboard.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } }
@@ -15,6 +18,8 @@ const markup = (keyboard) =>
 // ai: bot/ai.js, optional
 export function createBot({ store, token, api, users: spec, today, ai = null }) {
   const users = parseUsers(spec)
+  // a bot token starts with the bot's own user id: "123456:ABC..."
+  const botId = Number(String(token || '').split(':')[0]) || null
   const base = `${(api || 'https://api.telegram.org').replace(/\/+$/, '')}/bot${token}`
   const configured = Boolean(token && users.size)
 
@@ -65,10 +70,37 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     await store.set(`last:${chatId}`, last ?? '')
   }
 
-  async function handle(update) {
-    // Telegram sends an update again when the answer was slow; run each once
-    if (!Number.isInteger(update?.update_id) || !(await store.firstTime(update.update_id))) return
+  // The bot's own @username, asked of Telegram once per token and kept.
+  async function myName() {
+    if (!usernames.has(token)) {
+      const me = await call('getMe', {}).catch(() => null)
+      if (!me?.username) return null
+      usernames.set(token, me.username)
+    }
+    return usernames.get(token)
+  }
 
+  // A group message's text when it is addressed to this bot, with the bot's
+  // @mention taken out; null when it is people talking among themselves. As
+  // a group admin, or with privacy mode off, the bot is sent every message in
+  // the group, so "@Titis ..." or "/start@OtherBot" must not count as its own.
+  async function addressed(msg) {
+    const text = msg.text
+    if (typeof text !== 'string') return null
+    const name = await myName()
+    const ours = (n) => !name || n.toLowerCase() === name.toLowerCase()
+    const command = text.match(/^\/\w+(?:@(\w+))?/)
+    if (command) return !command[1] || ours(command[1]) ? text : null
+    const to = msg.reply_to_message?.from
+    if (to?.is_bot && (to.id === botId || (to.username && ours(to.username)))) return text
+    if (!name) return text.startsWith('@') ? text : null
+    const mention = String.raw`(^|[^\w@])@${name}(?!\w)`
+    if (!new RegExp(mention, 'i').test(text)) return null
+    return text.replace(new RegExp(mention, 'gi'), '$1').replace(/[ \t]{2,}/g, ' ').trim()
+  }
+
+  async function handle(update) {
+    if (!Number.isInteger(update?.update_id)) return
     const msg = update.message
     const cb = update.callback_query
     const from = msg?.from || cb?.from
@@ -76,12 +108,20 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     if (!from || !chat) return
     const private_ = chat.type === 'private'
 
-    // In a group, only what is addressed to the bot: a /command, an @mention,
-    // or a reply to one of its messages. Everything else is people talking.
+    // In a group, only what is addressed to the bot: a /command, a mention of
+    // it, or a reply to one of its messages. Everything else is people talking,
+    // and is dropped here, before anything is read or written.
+    let text = msg?.text
     if (msg && !private_) {
-      const text = msg.text || ''
-      if (!/^[/@]/.test(text) && !msg.reply_to_message?.from?.is_bot) return
+      text = await addressed(msg)
+      // no text in the log: it shows that Telegram delivered a group message
+      // and whether the bot took it for its own
+      console.log(`telegram group message ${update.update_id}: ${text === null ? 'not for the bot' : 'for the bot'}`)
+      if (text === null) return
     }
+
+    // Telegram sends an update again when the answer was slow; run each once
+    if (!(await store.firstTime(update.update_id))) return
 
     if (!users.has(String(from.id))) {
       if (cb) await call('answerCallbackQuery', { callback_query_id: cb.id, text: 'Maaf, tombol ini bukan untuk Anda.' })
@@ -111,11 +151,11 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
       return
     }
 
-    if (typeof msg.text !== 'string') {
+    if (typeof text !== 'string') {
       if (private_) await send(chat.id, { text: 'Maaf, saya baru bisa membaca pesan teks. 🙏' })
       return
     }
-    const reply = await run(msg.text, ctx)
+    const reply = await run(text, ctx)
     await send(chat.id, reply)
     await remember(chat.id, reply.last)
   }
