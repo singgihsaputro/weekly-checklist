@@ -89,14 +89,16 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     if (typeof text !== 'string') return null
     const name = await myName()
     const ours = (n) => !name || n.toLowerCase() === name.toLowerCase()
+    const mention = name ? String.raw`(^|[^\w@])@${name}(?!\w)` : null
+    // "/cek @Bot" and "tolong @Bot daftar" mean "/cek" and "tolong daftar"
+    const without = (t) => (mention ? t.replace(new RegExp(mention, 'gi'), '$1').replace(/[ \t]{2,}/g, ' ').trim() : t)
+
     const command = text.match(/^\/\w+(?:@(\w+))?/)
-    if (command) return !command[1] || ours(command[1]) ? text : null
+    if (command) return !command[1] || ours(command[1]) ? without(text) : null
     const to = msg.reply_to_message?.from
-    if (to?.is_bot && (to.id === botId || (to.username && ours(to.username)))) return text
+    if (to?.is_bot && (to.id === botId || (to.username && ours(to.username)))) return without(text)
     if (!name) return text.startsWith('@') ? text : null
-    const mention = String.raw`(^|[^\w@])@${name}(?!\w)`
-    if (!new RegExp(mention, 'i').test(text)) return null
-    return text.replace(new RegExp(mention, 'gi'), '$1').replace(/[ \t]{2,}/g, ' ').trim()
+    return new RegExp(mention, 'i').test(text) ? without(text) : null
   }
 
   // /cek: what the bot sees, for when it seems not to answer. It answers anyone

@@ -426,6 +426,9 @@ try {
   assert.match(r.text, /chat pribadi/)
   assert.doesNotMatch(r.text, /Privacy mode|Status bot/, 'privacy mode only matters in a group')
   assert.equal(await say('/cek@BotLain', { chat: group }), null, "another bot's /cek is not for this one")
+  assert.match((await say('/cek @SingFamsBot', { chat: group })).text, /Pengecekan bot/, 'a space before the bot name does not turn it into free text')
+  assert.match((await say('/daftar @SingFamsBot', { chat: group })).text, /Belanja Akhir Tahun/)
+  assert.match((await say('/daftar @BuTitis', { chat: group })).text, /Maaf|belum paham|tidak menemukan|Belanja/, 'a command followed by someone else is still read as a command')
 
   // a list pasted under a line about it, as people write them in a group
   r = await say(
