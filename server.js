@@ -659,7 +659,7 @@ const sendTelegram = async (chatId, text) => {
     const res = await fetch(`${telegramApiBase()}/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: clipped, disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: chatId, text: clipped, link_preview_options: { is_disabled: true } }),
     })
     const raw = await res.text()
     const body = raw ? JSON.parse(raw) : null

@@ -396,6 +396,7 @@ try {
     const privateNote = await telegram(9005, SINGGIH_TELEGRAM, '/catat Beli susu & bayar listrik')
     assert.match(telegramText(privateNote.sent), /Catatan pribadi tersimpan/)
     assert.equal(privateNote.sent[0].chat_id, SINGGIH_TELEGRAM, 'the reply goes to the sender')
+    assert.equal(privateNote.sent[0].link_preview_options.is_disabled, true, 'uses the current link preview parameter')
     assert.match(telegramSent.at(-1).url, /^\/bottest-telegram-token\/sendMessage$/, 'uses the configured bot')
     const privateId = savedId(privateNote.sent)
     assert.ok(privateId > 0, 'the save reply carries the note id')
