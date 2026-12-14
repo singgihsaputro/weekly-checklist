@@ -15,11 +15,23 @@ const ON_WORKERS = globalThis.navigator?.userAgent === 'Cloudflare-Workers'
 const HOSTED = ON_WORKERS || Boolean(process.env.VERCEL)
 
 // Turso in the cloud; a local SQLite file when no credentials are set.
-const db = createClient(
-  process.env.TURSO_DATABASE_URL
-    ? { url: process.env.TURSO_DATABASE_URL.trim(), authToken: process.env.TURSO_AUTH_TOKEN?.trim() }
-    : { url: `file:${process.env.DB_PATH || 'data.db'}` }
-)
+// Connected on first use, not on import: Cloudflare runs the module once to
+// check a deploy, and a Worker has no file to fall back on before its secrets
+// are set, so connecting here would fail the very first deploy.
+let client
+const connect = () => {
+  if (client) return client
+  const url = process.env.TURSO_DATABASE_URL?.trim()
+  if (!url && ON_WORKERS) throw new Error('TURSO_DATABASE_URL is not set on this Worker')
+  client = createClient(
+    url ? { url, authToken: process.env.TURSO_AUTH_TOKEN?.trim() } : { url: `file:${process.env.DB_PATH || 'data.db'}` }
+  )
+  return client
+}
+const db = {
+  execute: (...args) => connect().execute(...args),
+  batch: (...args) => connect().batch(...args),
+}
 // the Telegram bot's checklists (bot/), in the same database
 const store = createStore(db)
 
