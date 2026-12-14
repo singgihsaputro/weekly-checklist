@@ -51,6 +51,12 @@ assert.deepEqual(
   [['beras 5 kg', false], ['minyak 1,5 liter', true], ['telur', false], ['gula', false], ['teh', false]],
   'bullets go, ticks are kept, and a decimal comma does not split'
 )
+assert.deepEqual(
+  parseItems('6. les (balet, renang, sport {basket, tenis}), sepeda; [x] kumon').map((i) => [i.text, i.done]),
+  [['les (balet, renang, sport {basket, tenis})', false], ['sepeda', false], ['kumon', true]],
+  'a comma inside brackets does not split the item'
+)
+assert.deepEqual(parseItems('a (b, c\nd, e').map((i) => i.text), ['a (b, c', 'd', 'e'], 'a bracket left open ends with its line')
 assert.deepEqual(itemRefs('1, 3 dan 5-7').refs.map((r) => r.n), [1, 3, 5, 6, 7])
 assert.deepEqual(itemRefs('beras dan telur').refs.map((r) => r.text), ['beras', 'telur'])
 assert.equal(itemRefs('semua').all, true)
@@ -344,6 +350,20 @@ try {
 
   r = await say(undefined, { extra: { sticker: { file_id: 'x' } } })
   assert.match(r.text, /baru bisa membaca pesan teks/)
+
+  // a list pasted under a line about it, as people write them in a group
+  r = await say(
+    '@SingFamsBot\ncatat ini utk anak kita namanya dita,\nKursus Dita:\n1. Ngaji dan murojaah\n  2. Bahasa Inggris\n  3. Olahraga (balet,renang,sport {basket, tenis})\n4. Sepatu roda.',
+    { chat: group }
+  )
+  assert.match(r.text, /Checklist <b>Kursus Dita<\/b> untuk .+ sudah saya catat dengan 4 item/, '"catat ini ..." is not the name; the heading under it is')
+  assert.doesNotMatch(r.text, /\d\. ⬜ Kursus Dita/, 'and the heading is not an item')
+  assert.match(r.text, /3\. ⬜ Olahraga \(balet,renang,sport \{basket, tenis\}\)\n/, 'commas inside brackets keep the item whole')
+
+  r = await say('@SingFamsBot catat berikut untuk besok\nPersiapan Renang\n- handuk\n- kacamata renang', { chat: group })
+  assert.match(r.text, /Checklist <b>Persiapan Renang<\/b> untuk .+ dengan 2 item/, 'a heading without a colon, above a list')
+  r = await say('@SingFamsBot catat ini:\nberas\nminyak', { chat: group })
+  assert.match(r.text, /Checklist <b>Catatan \d+ \S+<\/b> .+ dengan 2 item/, 'plain lines under "catat ini" are still items')
 
   // ---- the AI, through a stand-in for Workers AI's env.AI ------------------------------------
   const ai = {

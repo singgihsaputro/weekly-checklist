@@ -3,7 +3,22 @@
 // `last` is the checklist this chat should treat as "the one we were just on".
 // `miss` marks a reply that found nothing to act on, which the AI gets a go at.
 
-import { addMonths, cut, findDate, findMonth, formatRupiah, itemRefs, norm, parse, parseItems, rupiah, tidy, trailingNumbers } from './parse.js'
+import {
+  addMonths,
+  cut,
+  findDate,
+  findMonth,
+  formatRupiah,
+  isListLine,
+  itemRefs,
+  norm,
+  parse,
+  parseItems,
+  PREAMBLE,
+  rupiah,
+  tidy,
+  trailingNumbers,
+} from './parse.js'
 import { checklistView, esc, help, listOverview, longDate, monthName, monthlyRecap, searchResults, shortDate } from './messages.js'
 
 const MAX_ITEMS = 100
@@ -211,9 +226,31 @@ async function create(cmd, ctx) {
     header = header.slice(0, colon)
   }
 
-  const d = findDate(header, ctx.today)
+  let d = findDate(header, ctx.today)
+  let title = tidy(d ? cut(header, d) : header)
+
+  // "catat ini utk anak kita,\nKursus Nana:\n1. Ngaji\n2. Kumon": the first
+  // line is about the list, and the name is the heading under it, a line that
+  // is not an item and ends in a colon or has a list below it
+  if (PREAMBLE.test(title)) {
+    title = tidy(title.replace(PREAMBLE, '').replace(/^(?:untuk|utk|buat|tentang)\s+/i, ''))
+    const lines = rest.split('\n')
+    const at = lines.findIndex((l) => tidy(l))
+    const line = lines[at] ?? ''
+    const c = line.search(COLON)
+    if (at >= 0 && !isListLine(line) && (c >= 0 || lines.slice(at + 1).some(isListLine))) {
+      let heading = c >= 0 ? line.slice(0, c) : line
+      rest = [c >= 0 ? line.slice(c + 1) : '', ...lines.slice(at + 1)].join('\n')
+      if (!d) {
+        d = findDate(heading, ctx.today)
+        if (d) heading = cut(heading, d)
+      }
+      title = tidy(heading)
+    }
+  }
+
   const date = d ? d.date : ctx.today
-  let name = capitalise(tidy(d ? cut(header, d) : header).slice(0, MAX_NAME))
+  let name = capitalise(title.slice(0, MAX_NAME))
   if (!name) name = `Catatan ${shortDate(date, ctx.today)}`
   const items = parseItems(rest)
   if (items.length > MAX_ITEMS) return { text: `Maaf, satu checklist paling banyak ${MAX_ITEMS} item.` }

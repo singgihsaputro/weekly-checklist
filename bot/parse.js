@@ -208,11 +208,34 @@ export const norm = (s) => tidy(s).toLowerCase()
 const BULLET = /^\s*(?:[-*•·–—+>]|\d{1,3}[.)](?!\d)|\[\s?\]|☐|⬜|◻️?)\s*/
 const TICKED = /^\s*(?:\[\s?[xX✓✔]\s?\]|✅|☑️?|✔️?)\s*/
 
-// A comma splits items unless it sits between two digits: "minyak 1,5 liter"
-// is one item, because that comma is a decimal point in Indonesian.
+// A line that is an item of a list: "- beras", "2. Kumon", "[x] telur".
+export const isListLine = (line) => BULLET.test(line) || TICKED.test(line)
+
+// Items split on new lines, semicolons and commas, but not on a comma between
+// two digits ("minyak 1,5 liter": a decimal point in Indonesian) or inside
+// brackets ("rockstar (balet, renang)": one item with its details).
+function splitItems(text) {
+  const s = String(text || '')
+  const parts = []
+  let part = ''
+  let depth = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if ('([{'.includes(c)) depth++
+    else if (')]}'.includes(c)) depth = Math.max(0, depth - 1)
+    const decimal = c === ',' && /\d/.test(s[i - 1] || '') && /\d/.test(s[i + 1] || '')
+    if (c === '\n' || (depth === 0 && (c === ';' || (c === ',' && !decimal)))) {
+      parts.push(part)
+      part = ''
+      if (c === '\n') depth = 0 // a bracket left open ends with its line
+    } else part += c
+  }
+  parts.push(part)
+  return parts
+}
+
 export function parseItems(text) {
-  return String(text || '')
-    .split(/\n|;|(?<!\d),|,(?!\d)/)
+  return splitItems(text)
     .map((raw) => {
       const bare = raw.replace(BULLET, '')
       const done = TICKED.test(bare)
@@ -264,6 +287,10 @@ const INTENTS = [
   ['list', /^(?:daftar|list|semua)(?=\s|$)/i],
   ['view', /^(?:lihat(?:kan)?|liat(?:in)?|tampilkan|tunjukkan|tunjukin|buka|cek|get|show|isi)(?=\s|$)/i],
 ]
+
+// "catat ini ...", "catat berikut ...": a first line that is about the list
+// below it rather than its name
+export const PREAMBLE = /^(?:ini|berikut(?:nya)?|yang\s+ini|yg\s+ini|(?:di\s*)?bawah\s+ini|list\s+ini|daftar\s+ini)(?=$|[\s,.:!])/i
 
 const NOUN = /^(?:checklist|cheklist|ceklist|ceklis|cek\s?list|check\s?list|list|catatan|catetan|note|notes)(?=\s|$)\s*/i
 const ITEM_NOUN = /^(?:item|barang|poin)(?=\s|$)\s*/i

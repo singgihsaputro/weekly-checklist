@@ -553,7 +553,12 @@ How it reads what is meant:
 - **An item on its own** (`sudah beli tiket kereta`) is looked for in the current
   checklist first, then in all of them; several matches get buttons.
 - **Items** split on new lines, semicolons and commas, but not the comma in
-  `1,5 liter`. A pasted line starting `[x]` or ✅ arrives ticked.
+  `1,5 liter` or commas inside brackets: `rockstar (balet, renang)` is one item.
+  A pasted line starting `[x]` or ✅ arrives ticked.
+- **A line about the list.** In `catat ini utk anak kita,` (or `catat berikut …`)
+  followed by `Kursus Nana:` and a numbered list, the first line only introduces
+  the list: the heading under it is the name, and the list its items. A date in
+  the first line still counts.
 - **Same name, same date**: the items go into the checklist that is already there
   rather than a second copy.
 - A tick records who made it, shown beside the item. Deleting a whole checklist
