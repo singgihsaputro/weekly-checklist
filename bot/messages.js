@@ -187,7 +187,7 @@ export function monthlyRecap({ month, lists, upcoming = [], who, today, closing 
 
 // ---- help ------------------------------------------------------------------------
 
-export function help(who) {
+export function help(who, { ai = false } = {}) {
   return {
     text: [
       `👋 Assalamualaikum, ${esc(who)}! Saya <b>${BOT_NAME}</b>.`,
@@ -224,6 +224,16 @@ export function help(who) {
       '• cari beras',
       '• rekap · rekap bulan lalu · rekap november',
       '',
+      ...(ai
+        ? [
+            '<b>Atau tulis dengan kalimat biasa</b> 🤖',
+            '• ingetin beli kado ultah Byuna minggu depan',
+            '• masih ada yang belum dibeli?',
+            '• berapa total cicilan bulan ini?',
+            '<i>Kalimat yang tidak cocok dengan perintah di atas dibaca oleh AI. Penghapusan dari AI selalu ditanyakan dulu.</i>',
+            '',
+          ]
+        : []),
       '<i>Tanggal bisa ditulis: hari ini, besok, lusa, senin, senin depan, 20 Desember, 20/12/2026, tanggal 5.</i>',
     ].join('\n'),
   }

@@ -13,6 +13,11 @@
     // only the API runs code; every other path is a static file or index.html
     "run_worker_first": ["/api/*"]
   },
+  // Workers AI for the Telegram bot (bot/ai.js). The model is AI_MODEL if set,
+  // otherwise bot/ai.js's default; AI_MODEL=off turns the AI off.
+  "ai": {
+    "binding": "AI"
+  },
   // keep variables set in the dashboard across deploys
   "keep_vars": true,
   "vars": {

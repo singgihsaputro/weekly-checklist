@@ -11,8 +11,9 @@ const markup = (keyboard) =>
     ? { reply_markup: { inline_keyboard: keyboard.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } }
     : {}
 
-// store: bot/store.js; users: "id:Sapaan,id:Sapaan"; today: () => YYYY-MM-DD
-export function createBot({ store, token, api, users: spec, today }) {
+// store: bot/store.js; users: "id:Sapaan,id:Sapaan"; today: () => YYYY-MM-DD;
+// ai: bot/ai.js, optional
+export function createBot({ store, token, api, users: spec, today, ai = null }) {
   const users = parseUsers(spec)
   const base = `${(api || 'https://api.telegram.org').replace(/\/+$/, '')}/bot${token}`
   const configured = Boolean(token && users.size)
@@ -96,6 +97,9 @@ export function createBot({ store, token, api, users: spec, today }) {
       today: today(),
       who: whoIs(from),
       last: Number(await store.get(`last:${chat.id}`)) || null,
+      ai,
+      // "typing…" while the AI thinks; nothing depends on it arriving
+      typing: () => call('sendChatAction', { chat_id: chat.id, action: 'typing' }).catch(() => {}),
     }
 
     if (cb) {

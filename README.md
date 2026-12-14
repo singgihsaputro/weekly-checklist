@@ -115,7 +115,9 @@ run `npm run preview:cf`. It runs in workerd, the same runtime as production, so
 needs `TURSO_DATABASE_URL` too — a local file does not work there.
 
 The free plan is plenty: 100,000 requests a day and 10 ms of CPU per request, and
-time spent waiting on Turso or Telegram does not count towards the CPU.
+time spent waiting on Turso, Telegram or Workers AI does not count towards the CPU.
+The Telegram bot's AI comes from the `ai` binding in `wrangler.jsonc`, with
+nothing to set up; see *Telegram bot → The AI* for what it costs.
 
 Express is on version 5 for this. Express 4's JSON parser loads `iconv-lite` 0.4,
 which crashes at startup on Workers; Express 5's does not. The one visible change is
@@ -516,8 +518,9 @@ table and another write path; it is a few lines when it is actually wanted.
 *Asisten Rumah Tangga Pak Singgih* keeps the family's checklists in a Telegram
 chat — each one a name, a date and its items — and sends a recap on the last
 evening of every month. It answers in Indonesian and reads plain Indonesian
-commands. Nothing goes to an AI service: the commands are read by the rules in
-`bot/parse.js`, so the same words always do the same thing.
+commands with the rules in `bot/parse.js`, so the same words always do the same
+thing. What those rules cannot read goes to an AI on Cloudflare Workers AI (see
+*The AI* below).
 
 | To | Say |
 |---|---|
@@ -530,6 +533,7 @@ commands. Nothing goes to an AI service: the commands are read by the rules in
 | find | `cari beras` — items and checklist names, in every month |
 | recap | `rekap` · `rekap bulan lalu` · `rekap november 2026` |
 | help | `/start` or `bantuan` |
+| or just say it | `ingetin beli kado ultah Byuna minggu depan` · `masih ada yang belum dibeli?` · `berapa total cicilan bulan ini?` (read by the AI) |
 
 Dates: *hari ini, besok, lusa, kemarin*, a weekday (*senin* … *minggu*, the coming
 one), *senin depan* (next week's), *minggu depan*, *20 Desember*, *20 des 2027*,
@@ -554,6 +558,57 @@ How it reads what is meant:
   rather than a second copy.
 - A tick records who made it, shown beside the item. Deleting a whole checklist
   always asks first.
+
+### The AI
+
+A message goes to the AI only when the rules above found nothing to do with it:
+it matches no command (`ingetin beli kado ultah Byuna minggu depan`, `masih ada
+yang belum dibeli?`), or it is a command whose checklist or item was not found
+(`sudah transfer gajinya mbak rum`). Everything the rules can read stays as it
+was: instant, and never sent to the AI. The AI (`bot/ai.js`) then does one of two
+things.
+
+- **It writes one of the bot's own commands**, which runs exactly as if it had
+  been typed. The reply starts with *🤖 Saya artikan:* and the command, so a wrong
+  reading shows at once. A delete it proposes asks first, with *Ya, jalankan* and
+  *Batal*, because a deleted item cannot be brought back; *hapus checklist* already
+  asks on its own. A command that again finds nothing is dropped.
+- **It answers a question** from the checklists, in Indonesian. It is shown the
+  chat's current checklist, every checklist from last month to next month and
+  every unfinished one, with their items, up to about 14,000 characters. Rupiah
+  written in items (`17.715.228`, `Rp 850rb`, `1,5 jt`) are added up by the code
+  for each checklist (total, ticked, not ticked), and the AI is told to quote
+  those sums rather than do the arithmetic itself. A bare number (`5 kg`, `2026`)
+  is not money.
+
+If the AI fails, gives no answer within 20 seconds, or answers with something
+unusable, the bot replies as it would have without it.
+
+**Model and cost.** `@cf/google/gemma-4-26b-a4b-it` (Gemma 4 26B), one of the two
+models Cloudflare recommends for smaller tasks, available on the Workers Free
+plan, with its thinking step switched off. It costs $0.10 per million input
+tokens and $0.30 per million output tokens. A question with a few months of
+checklists is about 2,000 to 5,000 tokens, which is 20 to 50 of the 10,000
+Neurons Workers AI gives free each day: a few hundred AI messages a day at no
+cost. When they run out, the Free plan refuses AI calls until 00:00 UTC (07:00
+WIB); the bot says so, and typed commands keep working. On the Workers Paid
+plan, use past the free Neurons is billed instead.
+
+**Changing it.** Set `AI_MODEL` in the Worker's *Variables and Secrets* to another
+Workers AI chat model, such as `@cf/zai-org/glm-4.7-flash`, or to `off` to turn
+the AI off. The model has to support JSON output. Cloudflare retires older models
+a few times a year; when the model in use is retired, AI calls fail, the bot falls
+back to the rules, and the Worker's logs show `workers ai:` errors. Then set
+`AI_MODEL` to a current one.
+
+**Privacy.** The message and the checklists it is shown go to Workers AI, inside
+Cloudflare, where the Worker already runs. Cloudflare's terms for Workers AI say
+it keeps neither inputs nor outputs once the answer is sent, and does not train
+models on them. The checklists themselves stay in Turso.
+
+**Locally.** `npm run dev` runs under plain node, which has no Workers AI, so the
+bot works without it. `npm run preview:cf` (wrangler) reaches the real Workers AI
+through `wrangler login`, and uses the same daily allowance.
 
 ### Who it talks to
 

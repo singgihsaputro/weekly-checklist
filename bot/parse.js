@@ -222,6 +222,27 @@ export function parseItems(text) {
     .filter((i) => i.text)
 }
 
+// ---- money -----------------------------------------------------------------
+
+// The amount of Rupiah written in an item, or null: "Rumah 17.715.228",
+// "Motor Rp 850000", "Gas 150rb", "Kontrakan 1,5 jt". The last one written
+// counts. A bare number is a quantity, not money: "beras 5 kg", "pajak 2026".
+export function rupiah(text) {
+  const re = /(?<![\d.,])(rp\.?\s*)?(\d{1,3}(?:\.\d{3})+(?![\d.])|\d+(?:[.,]\d+)?)(?:\s*(rb|ribu|k|jt|juta)\b)?/gi
+  let found = null
+  for (const [, rp, num, unit] of String(text || '').matchAll(re)) {
+    const grouped = /^\d{1,3}(?:\.\d{3})+$/.test(num)
+    if (!rp && !unit && !grouped) continue
+    const value = Number(grouped ? num.replace(/\./g, '') : num.replace(',', '.'))
+    const times = !unit ? 1 : /^(?:rb|ribu|k)$/i.test(unit) ? 1e3 : 1e6
+    if (value > 0) found = Math.round(value * times)
+  }
+  return found
+}
+
+// 21065228 -> "Rp 21.065.228"
+export const formatRupiah = (n) => `Rp ${String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`
+
 // ---- intents ---------------------------------------------------------------
 
 const FILLER_START = /^(?:tolong|mohon|coba|minta|bisa|please|pls|mbak|mba|bi|bik|bibi|bude|asisten)\s+/i

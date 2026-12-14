@@ -23,8 +23,9 @@ export const SCHEMA = [
     updated_at TEXT NOT NULL
   )`,
   'CREATE INDEX IF NOT EXISTS checklist_items_list ON checklist_items (checklist_id)',
-  // small facts the bot remembers: the checklist each chat last looked at, and
-  // which months have had their recap sent
+  // small facts the bot remembers: the checklist each chat last looked at,
+  // which months have had their recap sent, and a delete the AI proposed until
+  // someone answers it
   `CREATE TABLE IF NOT EXISTS bot_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -198,6 +199,18 @@ export function createStore(db) {
       return lists
     },
 
+    // checklists with their items, in the order of the ids given: what the AI
+    // is shown, read in two queries however many checklists there are
+    async full(ids) {
+      if (!ids.length) return []
+      const marks = ids.map(() => '?').join(',')
+      const lists = await all(`SELECT * FROM checklists WHERE id IN (${marks})`, ids)
+      const items = await all(`SELECT * FROM checklist_items WHERE checklist_id IN (${marks}) ORDER BY position, id`, ids)
+      const byId = new Map(lists.map((l) => [Number(l.id), { ...l, items: [] }]))
+      for (const i of items) byId.get(Number(i.checklist_id))?.items.push(i)
+      return ids.map((id) => byId.get(Number(id))).filter(Boolean)
+    },
+
     // true the first time an update is seen, false for a redelivery
     async firstTime(updateId) {
       const at = now()
@@ -220,6 +233,10 @@ export function createStore(db) {
               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
         args: [key, String(value), now()],
       })
+    },
+
+    async forget(key) {
+      await db.execute({ sql: 'DELETE FROM bot_state WHERE key = ?', args: [key] })
     },
   }
   return store

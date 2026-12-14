@@ -1,8 +1,9 @@
 // Turns a chat message (or a button press) into changes to the checklists and
 // a reply. Knows nothing about Telegram: a reply is { text, keyboard }, and
 // `last` is the checklist this chat should treat as "the one we were just on".
+// `miss` marks a reply that found nothing to act on, which the AI gets a go at.
 
-import { addMonths, cut, findDate, findMonth, itemRefs, norm, parse, parseItems, tidy, trailingNumbers } from './parse.js'
+import { addMonths, cut, findDate, findMonth, formatRupiah, itemRefs, norm, parse, parseItems, rupiah, tidy, trailingNumbers } from './parse.js'
 import { checklistView, esc, help, listOverview, longDate, monthName, monthlyRecap, searchResults, shortDate } from './messages.js'
 
 const MAX_ITEMS = 100
@@ -26,6 +27,7 @@ const capitalise = (s) => (s === s.toLowerCase() ? s.charAt(0).toUpperCase() + s
 
 const notFound = (ref, ctx) => ({
   text: `Maaf, ${esc(ctx.who)}, saya tidak menemukan checklist "<b>${esc(ref)}</b>".\nKetik <b>daftar</b> untuk melihat semua checklist, atau <b>cari ${esc(ref)}</b>.`,
+  miss: true,
 })
 
 const which = (lists, ctx) =>
@@ -33,6 +35,7 @@ const which = (lists, ctx) =>
 
 const noTarget = (example) => ({
   text: `Untuk checklist yang mana? Sebutkan namanya, misalnya: <code>${example}</code>\nAtau buka dulu dengan <b>lihat &lt;nama&gt;</b>, lalu perintah berikutnya berlaku untuk checklist itu.`,
+  miss: true,
 })
 
 // ---- finding things ---------------------------------------------------------
@@ -292,7 +295,7 @@ async function tick(cmd, ctx, done) {
     list = got.list
   }
   if (got.unclear.length) return choose(got.unclear[0], done ? 'c' : 'u', ctx)
-  if (!got.found.length) return { text: `Maaf, item "<b>${esc(got.missing.join(', ') || body)}</b>" tidak ketemu.` }
+  if (!got.found.length) return { text: `Maaf, item "<b>${esc(got.missing.join(', ') || body)}</b>" tidak ketemu.`, miss: true }
 
   await ctx.store.setDone(got.found.map((i) => i.id), done, ctx.who)
   const listId = list ? list.id : got.found[0].checklist_id
@@ -363,7 +366,7 @@ async function update(cmd, ctx) {
   }
   if (got.unclear.length || got.found.length > 1)
     return { text: `Ada beberapa item yang cocok dengan "<b>${esc(tidy(m[1]))}</b>". Sebutkan nomornya, misalnya: <code>ubah 2 di belanja bulanan jadi ${esc(text)}</code>` }
-  if (!got.found.length) return { text: `Maaf, item "<b>${esc(tidy(m[1]))}</b>" tidak ketemu.` }
+  if (!got.found.length) return { text: `Maaf, item "<b>${esc(tidy(m[1]))}</b>" tidak ketemu.`, miss: true }
   const item = got.found[0]
   await ctx.store.editItem(item.id, text)
   return view(item.checklist_id, ctx, `Siap, "${esc(item.text)}" sudah saya ubah menjadi "<b>${esc(text)}</b>".`)
@@ -433,7 +436,7 @@ async function remove(cmd, ctx) {
   if (!got.found.length) {
     const r = await resolve(body, ctx)
     if (r.list) return confirmDelete(await ctx.store.list(r.list.id), ctx)
-    return { text: `Maaf, "<b>${esc(body)}</b>" tidak ketemu.` }
+    return { text: `Maaf, "<b>${esc(body)}</b>" tidak ketemu.`, miss: true }
   }
   const listId = got.found[0].checklist_id
   await ctx.store.removeItems(got.found.map((i) => i.id))
@@ -539,11 +542,12 @@ async function unknown(cmd, ctx) {
   if (r.list) return view(r.list.id, ctx)
   return {
     text: `Maaf, ${esc(ctx.who)}, saya belum paham maksudnya. 🙏\nKetik <b>bantuan</b> untuk melihat contoh perintah.`,
+    miss: true,
   }
 }
 
 const HANDLERS = {
-  help: (cmd, ctx) => help(ctx.who),
+  help: (cmd, ctx) => help(ctx.who, { ai: Boolean(ctx.ai?.configured) }),
   create,
   add,
   check: (cmd, ctx) => tick(cmd, ctx, true),
@@ -557,10 +561,113 @@ const HANDLERS = {
   unknown,
 }
 
-// ctx: { store, today, who, last }
-export const run = (text, ctx) => {
+// A command as typed, without the AI. Commands the AI writes run through here too.
+const obey = (text, ctx) => {
   const cmd = parse(text)
   return HANDLERS[cmd.intent](cmd, ctx)
+}
+
+// ---- the AI ---------------------------------------------------------------------
+
+const AI_LISTS = 60
+const AI_DATA_CHARS = 14000
+
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+
+// What the AI is shown: the checklist this chat is on, then every checklist
+// from last month to next month and every unfinished one, nearest today first,
+// each with its items and the Rupiah written in them added up, so a question
+// about money is answered from sums the code did rather than the model.
+export async function aiContext(ctx) {
+  const month = ctx.today.slice(0, 7)
+  const from = `${addMonths(month, -1)}-01`
+  const to = `${addMonths(month, 1)}-31`
+  const pool = (await ctx.store.lists())
+    .filter((l) => l.id === ctx.last || (l.date >= from && l.date <= to) || l.total > l.done)
+    .sort((a, b) => (b.id === ctx.last) - (a.id === ctx.last) || gap(a.date, ctx.today) - gap(b.date, ctx.today) || a.id - b.id)
+  const lists = await ctx.store.full(pool.slice(0, AI_LISTS).map((l) => l.id))
+
+  const current = lists.find((l) => l.id === ctx.last)
+  const out = [
+    `Today: ${longDate(ctx.today)} (${ctx.today}).`,
+    `Writing: ${ctx.who}.`,
+    current ? `Current checklist in this chat: #${current.id} ${current.name}` : 'No checklist is current in this chat.',
+    '',
+  ]
+  if (!lists.length) out.push('There are no checklists yet.')
+  let size = out.join('\n').length
+  for (const [n, l] of lists.entries()) {
+    const block = [`#${l.id} ${l.name} | ${longDate(l.date)} | ${l.items.filter((i) => i.done).length} of ${l.items.length} done`]
+    l.items.forEach((it, i) => block.push(`  ${i + 1}. [${it.done ? 'x' : ' '}] ${clip(it.text, 160)}`))
+    const money = l.items.map((i) => ({ done: Boolean(i.done), value: rupiah(i.text) })).filter((m) => m.value)
+    if (money.length) {
+      const sum = (ms) => formatRupiah(ms.reduce((s, m) => s + m.value, 0))
+      block.push(
+        `  Amounts: total ${sum(money)}, ticked ${sum(money.filter((m) => m.done))}, not ticked ${sum(money.filter((m) => !m.done))}`
+      )
+    }
+    const text = block.join('\n')
+    if (size + text.length > AI_DATA_CHARS) {
+      out.push(`(${lists.length - n} more checklists not shown; "cari <word>" searches all of them)`)
+      break
+    }
+    out.push(text)
+    size += text.length + 1
+  }
+  if (pool.length > AI_LISTS) out.push('(Older finished checklists are not shown; "cari <word>" searches them.)')
+  return out.join('\n')
+}
+
+const understood = (command) => `🤖 <i>Saya artikan:</i> <code>${esc(clip(command, 200))}</code>`
+
+// A delete the AI proposed waits for a yes: a tick or an edit can be undone,
+// a deleted item cannot.
+async function askFirst(command, ctx) {
+  const key = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+  await ctx.store.set(`ai:${key}`, command)
+  return {
+    text: `🤖 Maksud ${esc(ctx.who)}: <code>${esc(command)}</code>?\nYang sudah dihapus tidak bisa dikembalikan.`,
+    keyboard: [[{ text: '🗑 Ya, jalankan', data: `ai:${key}` }, { text: 'Batal', data: 'an' }]],
+  }
+}
+
+// The message the rules found nothing for, read by the AI. Returns a reply,
+// { quota } when today's free AI allowance is used up, or null to keep the
+// rules' own answer.
+async function think(cmd, ctx) {
+  ctx.typing?.()
+  let out
+  try {
+    out = await ctx.ai.ask({ text: cmd.text, who: ctx.who, data: await aiContext(ctx) })
+  } catch (err) {
+    console.error('workers ai:', err.message)
+    return err.quota ? { quota: true } : null
+  }
+  if (out.action === 'answer') return { text: `🤖 ${esc(clip(out.text, 3500))}` }
+
+  const command = out.text.replace(/^`+|`+$/g, '').trim()
+  const next = parse(command)
+  // nothing the rules can run, or the same words that just found nothing
+  if (next.intent === 'unknown' || norm(next.text) === norm(cmd.text)) return null
+  // "hapus checklist ..." only asks, so it can run; other deletes ask here first
+  if (next.intent === 'delete' && !next.noun) return askFirst(command, ctx)
+  const reply = await HANDLERS[next.intent](next, ctx)
+  if (reply.miss) return null
+  return { ...reply, text: `${understood(command)}\n\n${reply.text}` }
+}
+
+// ctx: { store, today, who, last, ai, typing }
+export async function run(text, ctx) {
+  const cmd = parse(text)
+  const reply = await HANDLERS[cmd.intent](cmd, ctx)
+  if (!reply.miss || !ctx.ai?.configured) return reply
+  const better = await think(cmd, ctx)
+  if (better?.quota)
+    return {
+      ...reply,
+      text: `${reply.text}\n\n<i>🤖 Kuota AI gratis hari ini sudah habis; mulai pukul 07.00 WIB bisa dipakai lagi. Perintah biasa tetap jalan.</i>`,
+    }
+  return better || reply
 }
 
 // Button presses. The reply says whether to edit the message the button was on
@@ -610,5 +717,15 @@ export async function press(data, ctx) {
     }
   }
   if (kind === 'dn') return { edit: { text: 'Baik, checklist tidak jadi dihapus.' } }
+  // the yes or no to a delete the AI proposed
+  if (kind === 'ai') {
+    const key = `ai:${arg}`
+    const command = await store.get(key)
+    if (!command) return { edit: { text: 'Perintah ini sudah dijalankan atau sudah tidak berlaku.' } }
+    await store.forget(key)
+    const reply = await obey(command, ctx)
+    return { edit: { text: `🤖 Dijalankan: <code>${esc(command)}</code>` }, send: reply, toast: 'Dijalankan', last: reply.last }
+  }
+  if (kind === 'an') return { edit: { text: 'Baik, tidak jadi saya jalankan.' } }
   return { toast: 'Tombol ini sudah tidak berlaku.' }
 }

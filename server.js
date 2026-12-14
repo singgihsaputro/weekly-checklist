@@ -3,6 +3,7 @@ import { createClient } from '@libsql/client'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createStore } from './bot/store.js'
 import { createBot } from './bot/telegram.js'
+import { createAI } from './bot/ai.js'
 
 // .env.local in dev; on Cloudflare (or Vercel) the platform injects the real env
 try {
@@ -775,6 +776,13 @@ app.get(
 
 // ---- the Telegram bot --------------------------------------------------------
 
+// Workers AI, handed over by worker.js from the "ai" binding in wrangler.jsonc.
+// Under plain node there is none, and the bot works without the AI.
+let aiBinding = null
+export const useAI = (binding) => {
+  aiBinding = binding || null
+}
+
 const bot = () =>
   createBot({
     store,
@@ -782,6 +790,7 @@ const bot = () =>
     api: env('TELEGRAM_API'),
     users: env('TELEGRAM_USERS'),
     today,
+    ai: createAI({ binding: aiBinding, model: env('AI_MODEL') }),
   })
 
 // Telegram signs nothing, so the webhook is registered with a secret that

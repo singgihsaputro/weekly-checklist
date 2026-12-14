@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { findDate, findMonth, itemRefs, lastDayOfMonth, parse, parseItems, parseUsers } from './bot/parse.js'
+import { findDate, findMonth, formatRupiah, itemRefs, lastDayOfMonth, parse, parseItems, parseUsers, rupiah } from './bot/parse.js'
 
 // ---- the parser ----------------------------------------------------------------
 
@@ -76,6 +76,17 @@ assert.deepEqual([...parseUsers(' 111:Pak Singgih, 222:Bu Titis,333 ,junk')], [
   ['333', ''],
 ])
 
+assert.equal(rupiah('Rumah 17.715.228'), 17715228)
+assert.equal(rupiah('Motor Rp 850rb'), 850000)
+assert.equal(rupiah('Kontrakan 1,5 jt'), 1500000)
+assert.equal(rupiah('Listrik 350k'), 350000)
+assert.equal(rupiah('SPP Rp. 750.000'), 750000)
+assert.equal(rupiah('beras 5 kg'), null, 'a quantity is not money')
+assert.equal(rupiah('minyak 1,5 liter'), null)
+assert.equal(rupiah('pajak motor 2026'), null, 'nor is a year')
+assert.equal(rupiah('arisan 20.12.2026'), null, 'nor a date')
+assert.equal(formatRupiah(21065228), 'Rp 21.065.228')
+
 // ---- conversations through the webhook -------------------------------------------
 
 const calls = []
@@ -110,7 +121,7 @@ Object.assign(process.env, {
   TELEGRAM_API: 'http://127.0.0.1:3396',
 })
 delete process.env.TURSO_DATABASE_URL
-const { scheduled, DAILY_REPORT_CRON } = await import('./server.js')
+const { scheduled, DAILY_REPORT_CRON, useAI } = await import('./server.js')
 
 const base = 'http://localhost:3397'
 const SINGGIH = 111
@@ -333,6 +344,105 @@ try {
 
   r = await say(undefined, { extra: { sticker: { file_id: 'x' } } })
   assert.match(r.text, /baru bisa membaca pesan teks/)
+
+  // ---- the AI, through a stand-in for Workers AI's env.AI ------------------------------------
+  const ai = {
+    calls: [],
+    replies: [],
+    async run(model, input) {
+      ai.calls.push({ model, input })
+      const next = ai.replies.shift()
+      if (next instanceof Error) throw next
+      return typeof next === 'string' ? { choices: [{ message: { role: 'assistant', content: next } }] } : next
+    },
+  }
+  const aiSays = (action, text) => ai.replies.push(JSON.stringify({ action, text }))
+  const asked = () => ai.calls[ai.calls.length - 1]
+  useAI(ai)
+
+  await say('daftar')
+  assert.equal(ai.calls.length, 0, 'what the rules can read never goes to the AI')
+  assert.match((await say('bantuan')).text, /kalimat biasa/, 'help mentions the AI once it is on')
+
+  before = calls.length
+  aiSays('command', 'catat Kado ultah Byuna 21 Desember 2026: beli kado')
+  r = await say('ingetin beli kado ultah Byuna minggu depan ya')
+  assert.match(r.text, /^🤖 <i>Saya artikan:<\/i> <code>catat Kado ultah Byuna 21 Desember 2026: beli kado<\/code>/)
+  assert.match(r.text, /Checklist <b>Kado ultah Byuna<\/b> untuk Senin, 21 Desember 2026 sudah saya catat dengan 1 item/, 'the command it wrote ran')
+  assert.equal(asked().model, '@cf/google/gemma-4-26b-a4b-it')
+  assert.equal(asked().input.messages[1].content, 'ingetin beli kado ultah Byuna minggu depan')
+  assert.match(asked().input.messages[0].content, /Writing: Pak Singgih/)
+  assert.match(
+    asked().input.messages[0].content,
+    /Belanja Akhir Tahun \| Minggu, 27 Desember 2026 \| 0 of 2 done\n {2}1\. \[ \] gula pasir 2 kg\n {2}2\. \[ \] sabun/,
+    'it is shown the checklists with their items'
+  )
+  assert.equal(asked().input.response_format.type, 'json_schema')
+  assert.equal(asked().input.chat_template_kwargs.enable_thinking, false, 'no thinking step: faster and cheaper')
+  assert.ok(calls.slice(before).some((c) => c.method === 'sendChatAction'), '"typing…" while it thinks')
+
+  // money is added up by the code; the AI only reads the sums
+  await say('catat Cicilan 25 Desember 2026: Rumah 17.715.228, Gaji Bu Rum 2.500.000, Motor Rp 850rb')
+  await say('centang rumah')
+  aiSays('answer', 'Total cicilan Rp 21.065.228; yang belum dibayar Rp 3.350.000 <dua item>.')
+  r = await say('berapa total cicilan bulan ini?')
+  assert.equal(r.text, '🤖 Total cicilan Rp 21.065.228; yang belum dibayar Rp 3.350.000 &lt;dua item&gt;.', 'an answer is sent as escaped text')
+  assert.match(asked().input.messages[0].content, /Current checklist in this chat: #\d+ Cicilan/)
+  assert.match(asked().input.messages[0].content, /Amounts: total Rp 21\.065\.228, ticked Rp 17\.715\.228, not ticked Rp 3\.350\.000/)
+
+  ai.replies.push({ response: { action: 'answer', text: 'Sama-sama, Pak Singgih.' } })
+  assert.equal((await say('makasih banyak ya')).text, '🤖 Sama-sama, Pak Singgih.', "older models' { response } shape is read too")
+
+  // a delete from the AI waits for a yes
+  aiSays('command', 'hapus Motor Rp 850rb dari Cicilan')
+  r = await say('motornya udah lunas, coret aja')
+  assert.match(r.text, /Maksud Pak Singgih: <code>hapus Motor Rp 850rb dari Cicilan<\/code>\?/)
+  assert.match((await say('lihat cicilan')).text, /Motor Rp 850rb/, 'nothing is deleted before the yes')
+  out = await tap(button(r, /Ya, jalankan/).callback_data)
+  assert.match(out.find((c) => c.method === 'editMessageText').body.text, /Dijalankan/)
+  assert.match(out.find((c) => c.method === 'sendMessage').body.text, /Sudah saya hapus: Motor Rp 850rb/)
+  out = await tap(button(r, /Ya, jalankan/).callback_data)
+  assert.match(out.find((c) => c.method === 'editMessageText').body.text, /sudah tidak berlaku/, 'a second tap does nothing')
+
+  aiSays('command', 'hapus yang sudah dicentang dari Cicilan')
+  r = await say('bersihin yang udah lunas')
+  out = await tap(button(r, /Batal/).callback_data)
+  assert.match(out.find((c) => c.method === 'editMessageText').body.text, /tidak jadi/)
+  assert.match((await say('lihat cicilan')).text, /Rumah 17\.715\.228/, 'after Batal the ticked item is still there')
+
+  // a command whose item or checklist was not found gets a second reading
+  aiSays('command', 'centang Gaji Bu Rum di Cicilan')
+  r = await say('sudah transfer gajinya mbak rum')
+  assert.match(r.text, /Saya artikan:<\/i> <code>centang Gaji Bu Rum di Cicilan<\/code>/)
+  assert.match(r.text, /Sudah saya centang: Gaji Bu Rum 2\.500\.000/)
+
+  // whatever goes wrong, the answer without the AI
+  ai.replies.push(new Error('3040: Capacity temporarily exceeded, please try again.'))
+  assert.match((await say('apa kabar')).text, /belum paham/, 'the AI failing')
+  ai.replies.push('maaf, saya tidak tahu')
+  assert.match((await say('apa kabar')).text, /belum paham/, 'an answer that is not JSON')
+  aiSays('command', 'bla bla bla')
+  assert.match((await say('apa kabar')).text, /belum paham/, 'a command the rules cannot read')
+  aiSays('command', 'lihat kulkas')
+  assert.match((await say('buka kulkas dong')).text, /tidak menemukan checklist "<b>kulkas<\/b>"/, 'a command that finds nothing either')
+
+  ai.replies.push(new Error('3036: You have used up your daily free allocation of 10,000 neurons.'))
+  r = await say('apa kabar')
+  assert.match(r.text, /belum paham/)
+  assert.match(r.text, /Kuota AI gratis hari ini sudah habis/, 'and says when the free allowance is used up')
+
+  aiSays('answer', 'Yang belum dibeli: gula pasir 2 kg dan sabun.')
+  r = await say('@SingFamsBot masih ada yang belum dibeli?', { chat: group })
+  assert.match(r.text, /^🤖 Yang belum dibeli/, 'in the group, an @mention reaches the AI')
+  assert.equal(asked().input.messages[1].content, 'masih ada yang belum dibeli?', 'without the @mention')
+
+  const asks = ai.calls.length
+  process.env.AI_MODEL = 'off'
+  assert.match((await say('apa kabar')).text, /belum paham/)
+  assert.equal(ai.calls.length, asks, 'AI_MODEL=off turns it off')
+  delete process.env.AI_MODEL
+  useAI(null)
+  assert.ok(ai.replies.length === 0, 'every scripted AI answer was used')
 
   console.log('ok')
 } catch (err) {
