@@ -224,7 +224,7 @@ const init = () =>
     // accounts. telegram_update_id makes a redelivered webhook save once.
     await db.execute(
       `CREATE TABLE IF NOT EXISTS notes (
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         email TEXT NOT NULL,
         text TEXT NOT NULL,
         shared INTEGER NOT NULL DEFAULT 0,

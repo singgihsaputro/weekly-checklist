@@ -454,6 +454,12 @@ try {
     assert.equal(countNote(afterDelete, privateId), 0, 'the deleted note leaves the list')
     assert.equal(countNote(afterDelete, sharedId), 1, 'other notes are untouched')
     assert.equal(countNote(afterDelete, titisId), 0, 'her private note is still invisible')
+
+    const temporary = await telegram(9017, SINGGIH_TELEGRAM, '/catat temporary highest note')
+    const temporaryId = savedId(temporary.sent)
+    await telegram(9018, SINGGIH_TELEGRAM, `/hapus ${temporaryId}`)
+    const replacement = await telegram(9019, SINGGIH_TELEGRAM, '/catat replacement note')
+    assert.notEqual(savedId(replacement.sent), temporaryId, 'deleting the highest note does not reuse its id')
   }
 
   // ---- logout -------------------------------------------------------------
