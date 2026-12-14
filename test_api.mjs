@@ -1,4 +1,4 @@
-// Smoke check: Google sign-in, the allowlist, tasks, sholat, stats.
+// Smoke check: Google sign-in, the allowlist, tasks, sholat, stats, Telegram notes.
 // Run: node test_api.mjs
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -9,6 +9,9 @@ import { join } from 'node:path'
 const CLIENT_ID = 'test-client-id.apps.googleusercontent.com'
 const SINGGIH = 'singgih.rochmad@gmail.com'
 const TITIS = 'titis.ekaaprilia@gmail.com'
+const TELEGRAM_SECRET = 'test-telegram-webhook-secret'
+const SINGGIH_TELEGRAM = 111111
+const TITIS_TELEGRAM = 222222
 
 // --- a stand-in for Google's token endpoint ---------------------------------
 let respond = () => ({ status: 200, body: {} })
@@ -25,6 +28,19 @@ const stub = createServer((req, res) => {
 })
 await new Promise((r) => stub.listen(3398, r))
 
+// --- a stand-in for Telegram's Bot API --------------------------------------
+const telegramSent = []
+const telegramStub = createServer((req, res) => {
+  let raw = ''
+  req.on('data', (c) => (raw += c))
+  req.on('end', () => {
+    telegramSent.push({ url: req.url, body: JSON.parse(raw) })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, result: { message_id: telegramSent.length } }))
+  })
+})
+await new Promise((r) => telegramStub.listen(3397, r))
+
 const dbPath = join(tmpdir(), `checklist-test-${Date.now()}.db`)
 Object.assign(process.env, {
   DB_PATH: dbPath,
@@ -36,6 +52,10 @@ Object.assign(process.env, {
   GOOGLE_CLIENT_SECRET: 'test-client-secret',
   OAUTH_TOKEN_ENDPOINT: 'http://127.0.0.1:3398/token',
   OAUTH_REDIRECT_URI: 'http://localhost:3399/api/auth/callback',
+  TELEGRAM_API_BASE: 'http://127.0.0.1:3397',
+  TELEGRAM_BOT_TOKEN: 'test-telegram-token',
+  TELEGRAM_WEBHOOK_SECRET: TELEGRAM_SECRET,
+  TELEGRAM_USERS: `${SINGGIH_TELEGRAM}:${SINGGIH},${TITIS_TELEGRAM}:${TITIS}`,
 })
 delete process.env.TURSO_DATABASE_URL
 
@@ -50,6 +70,24 @@ const call = (p, o = {}) =>
     headers: { 'Content-Type': 'application/json', ...(cookie && { cookie }), ...o.headers },
   })
 const json = async (p, o) => (await call(p, o)).json()
+
+const telegram = async (updateId, userId, text, { secret = TELEGRAM_SECRET, chatType = 'private', textKey = 'text' } = {}) => {
+  const before = telegramSent.length
+  const message = {
+    message_id: updateId,
+    from: { id: userId, first_name: 'Test' },
+    chat: { id: chatType === 'private' ? userId : -999999, type: chatType },
+    date: Math.floor(Date.now() / 1000),
+  }
+  if (textKey) message[textKey] = text
+  const response = await call('/api/telegram/webhook', {
+    method: 'POST',
+    headers: { 'x-telegram-bot-api-secret-token': secret },
+    body: JSON.stringify({ update_id: updateId, message }),
+  })
+  return { response, sent: telegramSent.slice(before).map((x) => x.body) }
+}
+const telegramText = (sent) => sent.map((x) => x.text).join('\n')
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
 const idToken = (claims) => `${b64({ alg: 'RS256' })}.${b64(claims)}.not-checked-see-server-comment`
@@ -329,6 +367,94 @@ try {
     assert.equal(cleared.last30.ontime, before.last30.ontime, 'and the kept marks come back')
   }
 
+  // ---- telegram notes -------------------------------------------------------
+  {
+    const savedId = (sent) => Number(telegramText(sent).match(/#(\d+)/)?.[1])
+    const countNote = (text, id) => (text.match(new RegExp(`#${id} ·`, 'g')) || []).length
+
+    const badSecret = await telegram(9000, SINGGIH_TELEGRAM, '/catat secret', { secret: 'wrong' })
+    assert.equal(badSecret.response.status, 401, 'the webhook needs the Telegram secret')
+    assert.equal(badSecret.sent.length, 0, 'and a bad secret never reaches Telegram')
+
+    const stranger = await telegram(9001, 999999, '/whoami')
+    assert.equal(stranger.response.status, 200)
+    assert.match(telegramText(stranger.sent), /Bot ini private/)
+    assert.match(telegramText(stranger.sent), /999999/, 'a stranger can only learn their own id')
+
+    const group = await telegram(9002, SINGGIH_TELEGRAM, '/catatan', { chatType: 'group' })
+    assert.match(telegramText(group.sent), /chat pribadi/, 'notes stay out of group chats')
+
+    const help = await telegram(9003, SINGGIH_TELEGRAM, '/start')
+    assert.match(telegramText(help.sent), /Bot catatan SingFams/)
+    assert.match(telegramText(help.sent), /\/cari <kata>/)
+    assert.match(telegramText(help.sent), /\/lihat <id>/)
+
+    const emptyNote = await telegram(9004, SINGGIH_TELEGRAM, '/catat')
+    assert.match(telegramText(emptyNote.sent), /Tulis catatannya/)
+
+    const privateNote = await telegram(9005, SINGGIH_TELEGRAM, '/catat Beli susu & bayar listrik')
+    assert.match(telegramText(privateNote.sent), /Catatan pribadi tersimpan/)
+    assert.equal(privateNote.sent[0].chat_id, SINGGIH_TELEGRAM, 'the reply goes to the sender')
+    assert.match(telegramSent.at(-1).url, /^\/bottest-telegram-token\/sendMessage$/, 'uses the configured bot')
+    const privateId = savedId(privateNote.sent)
+    assert.ok(privateId > 0, 'the save reply carries the note id')
+
+    const duplicate = await telegram(9005, SINGGIH_TELEGRAM, '/catat Beli susu & bayar listrik')
+    assert.equal(duplicate.response.status, 200)
+    assert.equal(duplicate.sent.length, 0, 'a redelivered update is ignored once')
+
+    const sharedNote = await telegram(9006, SINGGIH_TELEGRAM, '/bagikan Jadwal imunisasi Byuna')
+    assert.match(telegramText(sharedNote.sent), /Catatan bersama tersimpan/)
+    const sharedId = savedId(sharedNote.sent)
+
+    const titisNote = await telegram(9007, TITIS_TELEGRAM, 'Resep MPASI kesukaan Byuna')
+    assert.match(telegramText(titisNote.sent), /Catatan pribadi tersimpan/, 'a plain message saves a private note')
+    const titisId = savedId(titisNote.sent)
+
+    const longBody = `Kajian tafsir.\n${'isi panjang '.repeat(24)}ending-marker`
+    const longNote = await telegram(9100, SINGGIH_TELEGRAM, `/catat ${longBody}`)
+    const longId = savedId(longNote.sent)
+    assert.ok(longId > 0, 'a long note saves')
+    const fullLong = telegramText((await telegram(9101, SINGGIH_TELEGRAM, `/lihat ${longId}`)).sent)
+    assert.ok(fullLong.includes('Kajian tafsir.\n'), 'the full note keeps its newlines')
+    assert.ok(fullLong.includes('ending-marker'), 'the full note is not truncated to the list preview')
+    const hiddenLong = telegramText((await telegram(9102, TITIS_TELEGRAM, `/lihat ${longId}`)).sent)
+    assert.match(hiddenLong, /tidak ditemukan atau tidak bisa kamu lihat/, 'she cannot open his private note')
+    const openedShared = telegramText((await telegram(9103, TITIS_TELEGRAM, `/lihat ${sharedId}`)).sent)
+    assert.ok(openedShared.includes('Jadwal imunisasi Byuna'), 'she can open a shared note')
+
+    const singgihList = telegramText((await telegram(9008, SINGGIH_TELEGRAM, '/catatan')).sent)
+    assert.ok(singgihList.includes('Beli susu & bayar listrik'), 'he sees his own note')
+    assert.ok(singgihList.includes('Jadwal imunisasi Byuna'), 'he sees the shared note')
+    assert.ok(!singgihList.includes('Resep MPASI'), 'he cannot see her private note')
+    assert.equal(countNote(singgihList, privateId), 1, 'the redelivered save did not duplicate the note')
+
+    const titisList = telegramText((await telegram(9009, TITIS_TELEGRAM, '/catatan 5')).sent)
+    assert.ok(titisList.includes('Resep MPASI kesukaan Byuna'), 'she sees her own note')
+    assert.ok(titisList.includes('Jadwal imunisasi Byuna'), 'she sees the shared note')
+    assert.ok(!titisList.includes('Beli susu'), 'she cannot see his private note')
+
+    const found = telegramText((await telegram(9010, SINGGIH_TELEGRAM, '/cari listrik')).sent)
+    assert.ok(found.includes('bayar listrik'), 'keyword search finds his note')
+    const foundShared = telegramText((await telegram(9011, TITIS_TELEGRAM, '/cari imunisasi')).sent)
+    assert.ok(foundShared.includes('Jadwal imunisasi'), 'she can search shared notes')
+    const notFound = telegramText((await telegram(9012, TITIS_TELEGRAM, '/cari listrik')).sent)
+    assert.match(notFound, /Tidak ada catatan/, 'search does not cross into private notes')
+
+    const wrongOwner = telegramText((await telegram(9013, TITIS_TELEGRAM, `/hapus ${privateId}`)).sent)
+    assert.match(wrongOwner, /tidak ditemukan atau bukan milikmu/, 'she cannot delete his note')
+
+    const noText = await telegram(9014, SINGGIH_TELEGRAM, undefined, { textKey: null })
+    assert.match(telegramText(noText.sent), /hanya bisa menyimpan catatan berupa teks/)
+
+    const deleted = telegramText((await telegram(9015, SINGGIH_TELEGRAM, `/hapus ${privateId}`)).sent)
+    assert.match(deleted, new RegExp(`Catatan #${privateId} dihapus`))
+    const afterDelete = telegramText((await telegram(9016, SINGGIH_TELEGRAM, '/catatan')).sent)
+    assert.equal(countNote(afterDelete, privateId), 0, 'the deleted note leaves the list')
+    assert.equal(countNote(afterDelete, sharedId), 1, 'other notes are untouched')
+    assert.equal(countNote(afterDelete, titisId), 0, 'her private note is still invisible')
+  }
+
   // ---- logout -------------------------------------------------------------
   assert.equal((await call('/api/logout', { method: 'POST' })).status, 204)
   cookie = ''
@@ -338,11 +464,12 @@ try {
 } catch (err) {
   // without this the finally below exits 0 before the throw is ever reported,
   // so a failing test looks exactly like a passing one
-  console.error('\nFAILED:', err.message)
+  console.error('\nFAILED:', err.stack || err.message)
   if (err.expected !== undefined) console.error('  expected:', err.expected, '\n  actual:  ', err.actual)
   process.exitCode = 1
 } finally {
   stub.close()
+  telegramStub.close()
   for (const suffix of ['', '-wal', '-shm']) rmSync(dbPath + suffix, { force: true })
   process.exit(process.exitCode ?? 0)
 }

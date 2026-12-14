@@ -219,6 +219,26 @@ const init = () =>
         PRIMARY KEY (email, date, item)
       )`
     )
+    // Telegram notes. Private by default; shared ones are visible to both
+    // accounts. telegram_update_id makes a redelivered webhook save once.
+    await db.execute(
+      `CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY,
+        email TEXT NOT NULL,
+        text TEXT NOT NULL,
+        shared INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,     -- ISO timestamp, UTC
+        telegram_update_id INTEGER UNIQUE
+      )`
+    )
+    // Telegram delivery is at-least-once. Claiming update ids here suppresses
+    // duplicate confirmations when Telegram redelivers a webhook.
+    await db.execute(
+      `CREATE TABLE IF NOT EXISTS telegram_updates (
+        update_id INTEGER PRIMARY KEY,
+        received_at TEXT NOT NULL
+      )`
+    )
     await absorbOldSholatTable()
   })().catch((e) => {
     ready = null
@@ -433,6 +453,256 @@ app.put(
           }
     )
     res.json({ email: req.email, date, item, level })
+  })
+)
+
+// ---- telegram notes ----------------------------------------------------------
+
+// TELEGRAM_USERS maps Telegram's numeric user ids to the same accounts Google
+// uses: "123456789:singgih@example.com,987654321:titis@example.com". Unknown
+// users can only learn their own id; they cannot read or write notes.
+const telegramUserMap = () => {
+  const out = {}
+  for (const entry of (env('TELEGRAM_USERS') || '').split(',')) {
+    const [id, rawEmail] = entry.split(':').map((part) => part.trim())
+    const email = (rawEmail || '').toLowerCase()
+    if (/^\d+$/.test(id || '') && USERS[email]) out[id] = email
+  }
+  return out
+}
+
+const TELEGRAM_COMMANDS = {
+  catat: 'note',
+  note: 'note',
+  n: 'note',
+  bagikan: 'share',
+  bagi: 'share',
+  share: 'share',
+  catatan: 'list',
+  notes: 'list',
+  list: 'list',
+  cari: 'find',
+  find: 'find',
+  search: 'find',
+  hapus: 'delete',
+  delete: 'delete',
+  del: 'delete',
+  lihat: 'get',
+  get: 'get',
+  show: 'get',
+  baca: 'get',
+  bantuan: 'help',
+  help: 'help',
+  start: 'help',
+  whoami: 'whoami',
+  id: 'whoami',
+}
+
+const parseTelegramCommand = (text) => {
+  const match = text.match(/^\/([a-z0-9_]+)(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i)
+  if (!match) return null
+  return { command: TELEGRAM_COMMANDS[match[1].toLowerCase()] || 'unknown', args: (match[2] || '').trim() }
+}
+
+const telegramHelp = () => `Bot catatan SingFams.
+
+Tulis pesan biasa untuk menyimpan catatan pribadi.
+
+Perintah:
+/catat <teks> — simpan catatan pribadi
+/bagikan <teks> — simpan catatan bersama
+/catatan [jumlah] — catatan terbaru
+/cari <kata> — cari catatan
+/lihat <id> — baca satu catatan lengkap
+/hapus <id> — hapus catatan milikmu
+/whoami — Telegram user id kamu
+/bantuan — bantuan ini
+
+Alias English: /note, /share, /notes, /find, /get, /delete, /help.
+
+Catatan pribadi hanya terlihat oleh penulisnya; catatan bersama terlihat oleh Singgih dan Titis.`
+
+const cleanNoteText = (text) => text.replace(/\r\n/g, '\n').trim()
+const likePattern = (query) => `%${query.replace(/[!%_]/g, (c) => `!${c}`)}%`
+const notePreview = (text) => {
+  const line = text.replace(/\s+/g, ' ').trim()
+  return line.length > 180 ? `${line.slice(0, 177)}…` : line
+}
+const noteTime = (iso) =>
+  new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ,
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(iso))
+const noteHeader = (note) =>
+  `#${note.id} · ${note.shared ? 'bersama' : 'pribadi'} · ${USERS[note.email]?.name || note.email} · ${noteTime(note.created_at)}`
+const formatNote = (note) => `${noteHeader(note)}\n${notePreview(note.text)}`
+
+const saveTelegramNote = async (email, text, shared, updateId) => {
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO notes (email, text, shared, created_at, telegram_update_id)
+          VALUES (?, ?, ?, ?, ?)`,
+    args: [email, text, shared ? 1 : 0, new Date().toISOString(), updateId],
+  })
+  return one('SELECT * FROM notes WHERE telegram_update_id = ?', [updateId])
+}
+
+const visibleNotes = (email, limit) =>
+  all('SELECT * FROM notes WHERE email = ? OR shared = 1 ORDER BY id DESC LIMIT ?', [email, limit])
+
+const searchNotes = (email, query, limit = 10) =>
+  all(
+    `SELECT * FROM notes
+     WHERE (email = ? OR shared = 1) AND text LIKE ? ESCAPE '!'
+     ORDER BY id DESC LIMIT ?`,
+    [email, likePattern(query), limit]
+  )
+
+const processTelegramUpdate = async (update) => {
+  const message = update.message
+  const chatId = message?.chat?.id
+  const userId = String(message?.from?.id || '')
+  if (!Number.isInteger(chatId) || !/^\d+$/.test(userId)) return null
+
+  if (message.chat.type !== 'private')
+    return { chatId, text: 'Demi privasi, bot ini hanya dipakai lewat chat pribadi.' }
+
+  const parsed = typeof message.text === 'string' ? parseTelegramCommand(message.text.trim()) : null
+  const email = telegramUserMap()[userId]
+
+  if (!email) {
+    return {
+      chatId,
+      text: `Bot ini private. Telegram user id kamu: ${userId}. Berikan id ini ke pemilik bot kalau akunmu memang perlu dihubungkan.`,
+    }
+  }
+
+  if (parsed?.command === 'whoami')
+    return { chatId, text: `Telegram user id kamu: ${userId}\nAkun terhubung: ${USERS[email].name}` }
+
+  if (typeof message.text !== 'string' || !message.text.trim())
+    return { chatId, text: 'Aku hanya bisa menyimpan catatan berupa teks.' }
+
+  const save = async (shared, raw) => {
+    const text = cleanNoteText(raw)
+    if (!text) return 'Tulis catatannya setelah perintah, misalnya: /catat jadwal imunisasi Byuna'
+    if (text.length > 3500) return `Catatan terlalu panjang (${text.length} karakter). Maksimal 3500 karakter.`
+    const note = await saveTelegramNote(email, text, shared, update.update_id)
+    return `Catatan ${shared ? 'bersama' : 'pribadi'} tersimpan sebagai #${note.id}.`
+  }
+
+  if (!parsed) return { chatId, text: await save(false, message.text) }
+
+  if (parsed.command === 'help') return { chatId, text: telegramHelp() }
+  if (parsed.command === 'note') return { chatId, text: await save(false, parsed.args) }
+  if (parsed.command === 'share') return { chatId, text: await save(true, parsed.args) }
+
+  if (parsed.command === 'list') {
+    let limit = 10
+    if (parsed.args) {
+      if (/^(all|semua)$/i.test(parsed.args)) limit = 15
+      else {
+        limit = Number(parsed.args)
+        if (!Number.isInteger(limit) || limit < 1) return { chatId, text: 'Pakai: /catatan [jumlah], misalnya /catatan 5' }
+        limit = Math.min(limit, 15)
+      }
+    }
+    const rows = await visibleNotes(email, limit)
+    if (!rows.length) return { chatId, text: 'Belum ada catatan. Tulis pesan biasa untuk menyimpan satu.' }
+    return { chatId, text: `Catatan terbaru:\n\n${rows.map(formatNote).join('\n\n')}` }
+  }
+
+  if (parsed.command === 'find') {
+    if (!parsed.args) return { chatId, text: 'Pakai: /cari <kata>, misalnya /cari imunisasi' }
+    const rows = await searchNotes(email, parsed.args)
+    if (!rows.length) return { chatId, text: `Tidak ada catatan yang cocok dengan “${parsed.args}”.` }
+    return { chatId, text: `Hasil untuk “${parsed.args}”:\n\n${rows.map(formatNote).join('\n\n')}` }
+  }
+
+  if (parsed.command === 'get') {
+    const id = Number(parsed.args)
+    if (!Number.isInteger(id) || id < 1) return { chatId, text: 'Pakai: /lihat <id>, misalnya /lihat 12' }
+    const note = await one('SELECT * FROM notes WHERE id = ?', [id])
+    if (!note || (note.email !== email && !note.shared))
+      return { chatId, text: `Catatan #${id} tidak ditemukan atau tidak bisa kamu lihat.` }
+    return { chatId, text: `${noteHeader(note)}\n\n${note.text}` }
+  }
+
+  if (parsed.command === 'delete') {
+    const id = Number(parsed.args)
+    if (!Number.isInteger(id) || id < 1) return { chatId, text: 'Pakai: /hapus <id>, misalnya /hapus 12' }
+    const note = await one('SELECT * FROM notes WHERE id = ?', [id])
+    if (!note || note.email !== email)
+      return { chatId, text: `Catatan #${id} tidak ditemukan atau bukan milikmu.` }
+    await db.execute({ sql: 'DELETE FROM notes WHERE id = ?', args: [id] })
+    return { chatId, text: `Catatan #${id} dihapus.` }
+  }
+
+  return { chatId, text: `Perintah tidak dikenal.\n\n${telegramHelp()}` }
+}
+
+const telegramApiBase = () => (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+
+// Replies are plain text deliberately: note contents never need escaping and a
+// stray Markdown character cannot change what the user wrote.
+const sendTelegram = async (chatId, text) => {
+  const token = env('TELEGRAM_BOT_TOKEN')
+  if (!token) {
+    console.error('telegram reply not sent: TELEGRAM_BOT_TOKEN is not configured')
+    return
+  }
+  const clipped = text.length > 4000 ? `${text.slice(0, 3980)}\n…` : text
+  try {
+    const res = await fetch(`${telegramApiBase()}/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: clipped, disable_web_page_preview: true }),
+    })
+    const raw = await res.text()
+    const body = raw ? JSON.parse(raw) : null
+    if (!res.ok || body?.ok === false)
+      console.error(`telegram sendMessage failed: ${res.status} ${body?.description || raw.slice(0, 200)}`)
+  } catch (e) {
+    console.error('telegram sendMessage failed', e)
+  }
+}
+
+const sameSecret = (a, b) => {
+  const left = Buffer.from(String(a || ''))
+  const right = Buffer.from(String(b || ''))
+  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right)
+}
+
+// Telegram calls this webhook. The secret token is configured with the webhook
+// URL at Telegram, so a stranger who finds the endpoint still cannot inject updates.
+app.post(
+  '/api/telegram/webhook',
+  route(async (req, res) => {
+    if (!env('TELEGRAM_BOT_TOKEN')) return res.sendStatus(503)
+    if (!sameSecret(env('TELEGRAM_WEBHOOK_SECRET'), req.headers['x-telegram-bot-api-secret-token']))
+      return res.sendStatus(401)
+
+    const update = req.body
+    if (!Number.isInteger(update?.update_id)) return res.json({ ok: true, ignored: true })
+
+    const claim = await db.execute({
+      sql: 'INSERT OR IGNORE INTO telegram_updates (update_id, received_at) VALUES (?, ?)',
+      args: [update.update_id, new Date().toISOString()],
+    })
+    if (claim.rowsAffected === 0) return res.json({ ok: true, duplicate: true })
+
+    try {
+      const reply = await processTelegramUpdate(update)
+      if (reply) await sendTelegram(reply.chatId, reply.text)
+    } catch (e) {
+      // Let Telegram retry real processing failures; saving is itself idempotent
+      // through notes.telegram_update_id.
+      await db.execute({ sql: 'DELETE FROM telegram_updates WHERE update_id = ?', args: [update.update_id] }).catch(() => {})
+      throw e
+    }
+    res.json({ ok: true })
   })
 )
 
