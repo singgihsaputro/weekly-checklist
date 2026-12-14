@@ -3,7 +3,7 @@
 // messages.js; this file only moves messages in and out.
 
 import { press, recapData, run } from './commands.js'
-import { COMMANDS, monthlyRecap } from './messages.js'
+import { COMMANDS, esc, monthlyRecap } from './messages.js'
 import { lastDayOfMonth, parseUsers } from './parse.js'
 
 // token -> the bot's @username, from getMe; kept for as long as the Worker is warm
@@ -99,6 +99,64 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     return text.replace(new RegExp(mention, 'gi'), '$1').replace(/[ \t]{2,}/g, ' ').trim()
   }
 
+  // /cek: what the bot sees, for when it seems not to answer. It answers anyone
+  // in any chat, because the usual reasons for silence are that Telegram does
+  // not send the bot the message (privacy mode) or the bot does not know who
+  // sent it, and neither can be found out from a reply that never comes.
+  async function diagnose(msg) {
+    const { chat, from } = msg
+    const grouped = chat.type !== 'private'
+    const me = await call('getMe', {}).catch(() => null)
+    const lines = ['🔧 <b>Pengecekan bot</b>']
+
+    lines.push(`• Bot: ${me?.username ? `@${esc(me.username)}` : 'nama bot tidak terbaca dari Telegram'}`)
+    lines.push(
+      `• Chat: ${
+        grouped
+          ? `${chat.type === 'supergroup' ? 'supergrup' : 'grup'}${chat.is_forum ? ' dengan topik' : ''} "${esc(chat.title || '')}"`
+          : 'chat pribadi'
+      }`
+    )
+
+    // a group admin who is "anonymous" writes as the group, not as a person
+    if (msg.sender_chat) {
+      lines.push(
+        '• Pengirim: <b>admin anonim</b> (pesan terkirim atas nama grup, jadi saya tidak tahu siapa Anda). Matikan <i>Remain Anonymous</i>: info grup → Administrators → nama Anda.'
+      )
+    } else if (users.has(String(from.id))) {
+      lines.push(`• Pengirim: dikenali sebagai <b>${esc(whoIs(from))}</b> (ID <code>${from.id}</code>)`)
+    } else {
+      lines.push(
+        `• Pengirim: ID <code>${from.id}</code> <b>belum terdaftar</b>. Di grup pesan orang yang belum terdaftar saya abaikan. Masukkan ID ini ke <code>TELEGRAM_USERS</code>.`
+      )
+    }
+
+    let admin = false
+    if (grouped && me?.id) {
+      const member = await call('getChatMember', { chat_id: chat.id, user_id: me.id }).catch(() => null)
+      admin = ['administrator', 'creator'].includes(member?.status)
+      if (member) lines.push(`• Status bot di grup: ${admin ? '<b>admin</b>' : member.status === 'member' ? 'anggota biasa' : esc(member.status)}`)
+      if (typeof me.can_read_all_group_messages === 'boolean')
+        lines.push(
+          `• Privacy mode: ${
+            me.can_read_all_group_messages
+              ? '<b>nonaktif</b>, Telegram mengirim semua pesan grup ke saya'
+              : '<b>aktif</b>, Telegram hanya mengirim /perintah dan balasan ke pesan saya'
+          }`
+        )
+    }
+    lines.push(`• AI: ${ai?.configured ? `aktif (<code>${esc(ai.model)}</code>)` : 'mati'}`)
+
+    if (grouped && me?.can_read_all_group_messages === false && !admin)
+      lines.push(
+        '',
+        '➡️ Pesan biasa di grup, termasuk yang memakai @mention, <b>mungkin tidak sampai</b> ke saya. Di @BotFather: /setprivacy → pilih bot → Disable, lalu keluarkan bot dari grup dan undang lagi. Atau jadikan bot admin grup.'
+      )
+    else if (grouped)
+      lines.push('', '➡️ Pengaturan grup sudah benar. Coba kirim: <code>@' + esc(me?.username || 'namabot') + ' daftar</code>')
+    return { text: lines.join('\n') }
+  }
+
   async function handle(update) {
     if (!Number.isInteger(update?.update_id)) return
     const msg = update.message
@@ -122,6 +180,11 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
 
     // Telegram sends an update again when the answer was slow; run each once
     if (!(await store.firstTime(update.update_id))) return
+
+    if (msg && /^\/cek(?:@\w+)?\s*$/i.test(String(text).trim())) {
+      await send(chat.id, await diagnose(msg))
+      return
+    }
 
     if (!users.has(String(from.id))) {
       if (cb) await call('answerCallbackQuery', { callback_query_id: cb.id, text: 'Maaf, tombol ini bukan untuk Anda.' })

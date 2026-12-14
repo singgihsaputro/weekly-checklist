@@ -638,6 +638,14 @@ above. The Worker's log has a line per group message it was sent —
 `telegram group message …: for the bot` or `not for the bot` — so a message that
 leaves no line never arrived.
 
+**`/cek` when the bot seems deaf.** `/cek` (or `/cek@SingFamsAssistantBot`) makes the
+bot say what it sees: the chat, who it takes the sender for (a stranger's ID, or an
+anonymous admin, who writes as the group and so is nobody to it), whether it is an
+admin of the group, whether privacy mode is on — read from Telegram itself — and
+whether the AI is on, with the next step if something is wrong. It answers anyone, in
+any chat, and is sent to the bot even with privacy mode on, which is why it can
+explain why other messages do not arrive.
+
 ### Setting it up
 
 1. In Telegram, message @BotFather: `/newbot`, choose a name, copy the token.

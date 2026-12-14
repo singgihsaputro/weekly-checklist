@@ -97,6 +97,8 @@ assert.equal(formatRupiah(21065228), 'Rp 21.065.228')
 
 const calls = []
 let failNext = null
+let privacyOff = false // what getMe says about the bot's privacy mode
+let botIsAdmin = false
 const telegram = createServer((req, res) => {
   let raw = ''
   req.on('data', (c) => (raw += c))
@@ -110,7 +112,11 @@ const telegram = createServer((req, res) => {
       return res.end(JSON.stringify({ ok: false, description: 'Forbidden: bot was blocked by the user' }))
     }
     const result =
-      method === 'getMe' ? { id: 4242, is_bot: true, username: 'SingFamsBot' } : { message_id: calls.length }
+      method === 'getMe'
+        ? { id: 4242, is_bot: true, username: 'SingFamsBot', can_read_all_group_messages: privacyOff }
+        : method === 'getChatMember'
+          ? { status: botIsAdmin ? 'administrator' : 'member' }
+          : { message_id: calls.length }
     res.end(JSON.stringify({ ok: true, result }))
   })
 })
@@ -390,6 +396,36 @@ try {
     "the bot's own name was asked for once, not for every message"
   )
   assert.equal(calls.filter((c) => c.method === 'getMe').length, 1)
+
+  // /cek: the bot says what it sees, to anyone, in any chat
+  r = await say('/cek', { chat: { id: -100123, type: 'supergroup', title: 'Sing Fams', is_forum: true } })
+  assert.match(r.text, /Pengecekan bot/)
+  assert.match(r.text, /Bot: @SingFamsBot/)
+  assert.match(r.text, /supergrup dengan topik "Sing Fams"/)
+  assert.match(r.text, /dikenali sebagai <b>Pak Singgih<\/b> \(ID <code>111<\/code>\)/)
+  assert.match(r.text, /Status bot di grup: anggota biasa/)
+  assert.match(r.text, /Privacy mode: <b>aktif<\/b>/)
+  assert.match(r.text, /mungkin tidak sampai/, 'with privacy mode on it says free text may not arrive, and what to do')
+  assert.match(r.text, /AI: mati/, 'the AI is off here: no binding is set at this point')
+
+  privacyOff = true
+  r = await say('/cek@SingFamsBot', { chat: group })
+  assert.match(r.text, /Privacy mode: <b>nonaktif<\/b>/)
+  assert.match(r.text, /Pengaturan grup sudah benar/)
+
+  privacyOff = false
+  botIsAdmin = true
+  assert.match((await say('/cek', { chat: group })).text, /Status bot di grup: <b>admin<\/b>[\s\S]*Pengaturan grup sudah benar/, 'an admin bot gets every message whatever privacy says')
+  botIsAdmin = false
+
+  r = await say('/cek', { from: STRANGER, chat: group })
+  assert.match(r.text, /ID <code>999<\/code> <b>belum terdaftar<\/b>/, 'a stranger is told their ID, which is the usual reason for silence in a group')
+  r = await say('/cek', { chat: group, extra: { sender_chat: { id: -100123, type: 'supergroup' } } })
+  assert.match(r.text, /admin anonim[\s\S]*Remain Anonymous/, 'an anonymous admin is told why the bot cannot tell who it is')
+  r = await say('/cek')
+  assert.match(r.text, /chat pribadi/)
+  assert.doesNotMatch(r.text, /Privacy mode|Status bot/, 'privacy mode only matters in a group')
+  assert.equal(await say('/cek@BotLain', { chat: group }), null, "another bot's /cek is not for this one")
 
   // a list pasted under a line about it, as people write them in a group
   r = await say(
