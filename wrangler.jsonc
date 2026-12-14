@@ -1,0 +1,29 @@
+// Cloudflare Workers: the express API (worker.js) plus the built frontend.
+// Secrets are set in the dashboard or with `npx wrangler secret put NAME`;
+// see README.md, "Hosting on Cloudflare".
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "weekly-checklist",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    // only the API runs code; every other path is a static file or index.html
+    "run_worker_first": ["/api/*"]
+  },
+  // keep variables set in the dashboard across deploys
+  "keep_vars": true,
+  "vars": {
+    "APP_TZ": "Asia/Jakarta"
+  },
+  "triggers": {
+    // 20:00 in Jakarta (13:00 UTC) on the 28th to the 31st; the code sends the
+    // recap only on the evening that is really the last day of the month
+    "crons": ["0 13 28-31 * *"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

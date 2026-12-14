@@ -1,11 +1,16 @@
 # Daily Routines
 
-React + Express + SQLite (via libSQL). Runs off a local file on your machine,
-off a hosted [Turso](https://turso.tech) database when `TURSO_DATABASE_URL` is set.
+React + Express + SQLite (via libSQL), hosted on Cloudflare Workers. Runs off a
+local file on your machine, off a hosted [Turso](https://turso.tech) database when
+`TURSO_DATABASE_URL` is set.
 
 A shared task list, a per-person record of twelve daily routines, and one
 analytics page comparing the two. Readable by week or one day at a time. Sign in
 with Google; two allowlisted accounts, no sign-up.
+
+Beside it, a Telegram bot — the household assistant — keeps the family's
+checklists by chat in plain Indonesian and sends a recap on the last evening of
+every month. See [Telegram bot](#telegram-bot-the-household-assistant).
 
 Installable: it ships a web manifest and iOS home-screen icons, so *Add to Home
 Screen* gives it an app icon and a standalone window. There is deliberately **no
@@ -17,6 +22,7 @@ and the cache invalidation would be real work for nothing.
 ```bash
 npm install
 npm run dev        # vite on :5173, api on :3001
+npm test           # the API and the Telegram bot, against throwaway databases
 ```
 
 ## Production (single process, serves built frontend + API)
@@ -27,7 +33,7 @@ npm start          # http://localhost:3001
 ```
 
 Copy `.env.example` to `.env.local` and fill it in — the server reads that file
-automatically. Values already in the environment win, so CI and Vercel override it.
+automatically. Values already in the environment win, so CI and Cloudflare override it.
 
 | Variable | Why |
 |---|---|
@@ -36,6 +42,11 @@ automatically. Values already in the environment win, so CI and Vercel override 
 | `OAUTH_REDIRECT_URI` | must match a URI registered on that client, exactly |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | hosted DB; without them it uses a local file |
 | `APP_TZ` | day boundaries (default `Asia/Jakarta`) |
+| `APP_URL` | the app's address, for links in the emails |
+| `CRON_SECRET` | bearer token for `/api/cron/*`; unset closes them to everyone |
+| `TELEGRAM_BOT_TOKEN` | the bot's token from @BotFather; unset means the bot is off |
+| `TELEGRAM_WEBHOOK_SECRET` | any long random string; Telegram sends it with every update and anything without it is refused |
+| `TELEGRAM_USERS` | who the bot serves and how it addresses them: `123456789:Pak Singgih,987654321:Bu Titis` |
 | `PORT`, `DB_PATH` | local only — default 3001 and `./data.db` |
 
 ## Hosting
@@ -44,13 +55,14 @@ Two shapes work:
 
 | Host | Works? | Why |
 |---|---|---|
-| Vercel | yes | serverless + Turso, no disk needed — see below |
+| Cloudflare Workers | yes — **the host** | serverless + Turso, no disk needed — see below |
+| Vercel | yes — the previous host | being retired, see *Moving from Vercel* |
 | VPS (DigitalOcean, Hetzner, Linode, EC2) | yes | full disk, see below |
 | Render / Railway / Fly.io | yes | attach a persistent volume, point `DB_PATH` at it |
 | Shared cPanel hosting | usually no | needs Node 18+ and a persistent process |
 
 Serverless hosts have an ephemeral filesystem, so a SQLite **file** is lost on every deploy.
-Set `TURSO_DATABASE_URL` and the data lives in Turso instead, and Vercel works fine.
+Set `TURSO_DATABASE_URL` and the data lives in Turso instead, and Cloudflare works fine.
 
 Build and start commands are the same everywhere:
 
@@ -61,10 +73,13 @@ npm start                   # start
 
 Env vars: `PORT` (host usually sets it), `DB_PATH` (point at the persistent disk).
 
-### Vercel
+### Cloudflare Workers
 
-The frontend is served from the CDN; `api/index.js` runs the express app as one serverless
-function (`vercel.json` routes every `/api/*` request to it). No disk, so the data goes to Turso.
+`worker.js` runs the same express app on Workers, through `nodejs_compat` and
+Cloudflare's `node:http` server support, and Workers Assets serves the built
+frontend from `dist/`. `wrangler.jsonc` sends only `/api/*` to the code; every other
+path is a static file, or `index.html` for the app's own routes. No disk, so the data
+goes to Turso — on Workers the libSQL client picks its HTTP driver by itself.
 
 1. Create the database — [install the CLI](https://docs.turso.tech/cli/installation), then:
 
@@ -75,14 +90,50 @@ function (`vercel.json` routes every `/api/*` request to it). No disk, so the da
    turso db tokens create weekly-checklist     # -> TURSO_AUTH_TOKEN
    ```
 
-   The `tasks` table creates itself on the first request.
+   The tables create themselves on the first request. Moving from Vercel? Skip
+   this and reuse the same two values: the data is already there.
 
-2. On [vercel.com/new](https://vercel.com/new), import this repo. The Vite preset is detected;
-   leave the build settings alone.
+2. In the Cloudflare dashboard: **Workers & Pages → Create → Import a repository**,
+   and pick this repo. Build command `npm run build`, deploy command
+   `npx wrangler deploy`. The Worker must be called `weekly-checklist`, the name in
+   `wrangler.jsonc`. From then on every push to `main` deploys itself.
+   (From a terminal instead: `npx wrangler login`, then `npm run deploy`.)
 
-3. Add every variable from the table above (Settings → Environment Variables), then
-   deploy. `SESSION_SECRET` and the Google client are required — sign-in fails
-   closed without them, which locks *everyone* out, not just strangers.
+3. **Settings → Variables and Secrets**: add every variable from the table above as
+   a *Secret* (`APP_TZ` is already in `wrangler.jsonc`), with
+   `OAUTH_REDIRECT_URI=https://weekly-checklist.<subdomain>.workers.dev/api/auth/callback`
+   and `APP_URL=https://weekly-checklist.<subdomain>.workers.dev`. `SESSION_SECRET`
+   and the Google client are required — sign-in fails closed without them, which
+   locks *everyone* out, not just strangers. `keep_vars` in `wrangler.jsonc` stops a
+   deploy from wiping what was set in the dashboard.
+
+4. Register that redirect URI on the Google client (below), then set up the bot
+   (see *Telegram bot*).
+
+To try the Worker before deploying, put the variables in `.dev.vars` (gitignored) and
+run `npm run preview:cf`. It runs in workerd, the same runtime as production, so it
+needs `TURSO_DATABASE_URL` too — a local file does not work there.
+
+The free plan is plenty: 100,000 requests a day and 10 ms of CPU per request, and
+time spent waiting on Turso or Telegram does not count towards the CPU.
+
+Express is on version 5 for this. Express 4's JSON parser loads `iconv-lite` 0.4,
+which crashes at startup on Workers; Express 5's does not. The one visible change is
+the catch-all route, now written `/{*path}`.
+
+### Moving from Vercel
+
+`vercel.json` and `api/index.js` stay until Cloudflare is serving, so the app is
+never down in between:
+
+1. Deploy to Cloudflare as above with the **same** Turso database, `SESSION_SECRET`
+   and Google client.
+2. Add the `workers.dev` redirect URI to the Google client and sign in on the new
+   address. Cookies belong to an address, so everyone signs in once there.
+3. Point the bot at it: `npm run bot:setup -- https://weekly-checklist.<subdomain>.workers.dev`.
+4. On each phone, remove the old home-screen icon and add the new address.
+5. Delete the project on Vercel, then remove `vercel.json` and `api/index.js` here,
+   and the `vercel.app` redirect URI from the Google client.
 
 ### The Google client
 
@@ -91,7 +142,7 @@ create an **OAuth client ID** of type *Web application* and register both redire
 URIs exactly:
 
 ```
-https://<your-app>.vercel.app/api/auth/callback
+https://weekly-checklist.<subdomain>.workers.dev/api/auth/callback
 http://localhost:5173/api/auth/callback
 ```
 
@@ -295,6 +346,20 @@ are still there, and renamed rather than flagged, so the copy cannot run twice.
 
 Swap to Postgres only if you outgrow it — 4 queries in `server.js` change, nothing else.
 
+### Checklists (the Telegram bot)
+
+Kept by `bot/store.js` in the same database, and created on boot like the rest.
+
+| table | columns |
+|---|---|
+| `checklists` | `name`, `date` (`YYYY-MM-DD` in `APP_TZ`), `created_by` (how the bot addressed whoever wrote it), `created_at`, `updated_at` |
+| `checklist_items` | `checklist_id`, `position`, `text`, `done` 0/1, `done_by`, `done_at`, `created_at`, `updated_at` |
+| `bot_state` | `key` → `value`: each chat's current checklist (`last:<chat>`), and the months whose recap went out (`recap:YYYY-MM`) |
+| `bot_updates` | the Telegram `update_id`s handled in the last week, so a redelivery runs once. A set rather than the highest number seen: after a quiet week Telegram restarts its numbering at a random point |
+
+Deleting a checklist deletes its items in the same batch. Item numbers are not
+stored: they are positions in the list as shown, so they close up after a delete.
+
 ## Auth
 
 Google decides *who someone is*; the allowlist in `server.js` decides *who gets
@@ -391,15 +456,16 @@ browser's own overscroll from competing.
 
 ## The 9pm report
 
-`GET /api/cron/daily-report` composes both days and emails them. Vercel's
-scheduler calls it, authenticating with `CRON_SECRET` as a bearer token — and if
-that variable is unset the endpoint refuses everyone, the scheduler included,
-rather than falling open.
+**Paused.** The code is all here; nothing schedules it.
 
-Vercel cron schedules are **UTC**, so 21:00 in Jakarta is `0 14 * * *`. On the
-Hobby plan a cron fires approximately rather than to the minute; if you need it
-exactly at nine, point an external scheduler at the same URL with the same bearer
-token.
+`GET /api/cron/daily-report` composes both days and emails them, authenticating
+with `CRON_SECRET` as a bearer token — and if that variable is unset the endpoint
+refuses everyone, the scheduler included, rather than falling open.
+
+To resume it on Cloudflare, add `"0 14 * * *"` to `triggers.crons` in
+`wrangler.jsonc`: `scheduled()` in `server.js` sends the email when that schedule
+fires (`DAILY_REPORT_CRON`). Cron schedules are **UTC**, so 21:00 in Jakarta is
+`0 14 * * *`. Any external scheduler can call the URL above with the bearer token instead.
 
 Add `?dry=1` to render the report as JSON without sending it, and `?date=` to
 build one for a past day. Both still need the bearer token.
@@ -410,7 +476,7 @@ tested without a database or an inbox.
 ### Why Brevo
 
 Sending needs a verified sender, and verification normally means proving you own a
-domain. This app has no domain, only a `vercel.app` subdomain. Brevo confirms a
+domain. This app has no domain, only a `workers.dev` subdomain. Brevo confirms a
 **single address** with a code it emails you, which is the free path that needs no
 DNS. Its API is plain HTTP, so there is no SMTP client to carry either.
 
@@ -444,3 +510,102 @@ them, and a wrong shape is worse than no feature.
 
 They are the same every week. Making them editable per week would mean another
 table and another write path; it is a few lines when it is actually wanted.
+
+## Telegram bot: the household assistant
+
+*Asisten Rumah Tangga Pak Singgih* keeps the family's checklists in a Telegram
+chat — each one a name, a date and its items — and sends a recap on the last
+evening of every month. It answers in Indonesian and reads plain Indonesian
+commands. Nothing goes to an AI service: the commands are read by the rules in
+`bot/parse.js`, so the same words always do the same thing.
+
+| To | Say |
+|---|---|
+| write a checklist | `catat Belanja Bulanan 20 Desember: beras 5 kg, minyak goreng, telur` — or the name and date on the first line and one item per line below it |
+| see them | `daftar` · `lihat belanja bulanan` · `lihat besok` · `lihat desember` |
+| tick, untick | `centang beras di belanja bulanan` · `centang 1, 3` · `batal centang telur` · or tap the item's button |
+| add items | `tambah sabun, sampo ke belanja bulanan` |
+| change | `ubah beras jadi beras 10 kg` · `ganti nama belanja bulanan jadi belanja akhir tahun` · `ubah tanggal belanja bulanan jadi 27 Desember` |
+| remove | `hapus telur dari belanja bulanan` · `hapus yang sudah dicentang` · `hapus checklist belanja bulanan` (asks first) |
+| find | `cari beras` — items and checklist names, in every month |
+| recap | `rekap` · `rekap bulan lalu` · `rekap november 2026` |
+| help | `/start` or `bantuan` |
+
+Dates: *hari ini, besok, lusa, kemarin*, a weekday (*senin* … *minggu*, the coming
+one), *senin depan* (next week's), *minggu depan*, *20 Desember*, *20 des 2027*,
+*20/12/2026*, *2026-12-20*, *tanggal 5*. A date given without its year, or without
+its month, is the nearest one, so on 28 December *tanggal 5* is 5 January. No date
+means today. Polite words around a command (*tolong … ya*) are fine.
+
+How it reads what is meant:
+
+- **The checklist you were just on.** Any reply showing a checklist makes it the
+  chat's current one, so `centang 2`, `tambah sabun` and `hapus yang sudah
+  dicentang` need no name.
+- **Names repeat.** A *Belanja Bulanan* every month is normal; a name picks the one
+  dated nearest today. Add a date (`lihat belanja bulanan 20 november`) or the
+  number shown beside it (`lihat #12`) for another. A loose name that fits several
+  different checklists gets buttons to pick from.
+- **An item on its own** (`sudah beli tiket kereta`) is looked for in the current
+  checklist first, then in all of them; several matches get buttons.
+- **Items** split on new lines, semicolons and commas, but not the comma in
+  `1,5 liter`. A pasted line starting `[x]` or ✅ arrives ticked.
+- **Same name, same date**: the items go into the checklist that is already there
+  rather than a second copy.
+- A tick records who made it, shown beside the item. Deleting a whole checklist
+  always asks first.
+
+### Who it talks to
+
+`TELEGRAM_USERS` lists the Telegram user IDs it serves and how it addresses each:
+`123456789:Pak Singgih,987654321:Bu Titis`. Anyone else is told politely that it
+only serves this family, along with their own Telegram ID — which is also how to
+find the IDs for the list. Their messages and button taps change nothing.
+
+It works in a family group too. There it answers only what is addressed to it — a
+/command, an @mention or a reply to one of its messages — and ignores the chat
+around it. With BotFather's privacy mode on (the default) Telegram only delivers
+those anyway.
+
+### Setting it up
+
+1. In Telegram, message @BotFather: `/newbot`, choose a name, copy the token.
+2. Make up a webhook secret, for example `openssl rand -hex 32`.
+3. Add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` and `TELEGRAM_USERS` to the
+   Worker's secrets, and to `.env.local` for running it locally.
+4. With the same token and secret in `.env.local` (or the shell), run
+   `npm run bot:setup -- https://weekly-checklist.<subdomain>.workers.dev`. It
+   registers the webhook with its secret and fills in the bot's command menu.
+5. Open the bot and press Start. If it answers that it only serves the family, put
+   the ID it shows into `TELEGRAM_USERS` and try again.
+
+Locally there is no public address for Telegram to call, so run `npm run bot:poll`
+beside `npm run dev`: it fetches updates itself and posts them to the local
+webhook. That takes the webhook away from the deployed app while it runs;
+`npm run bot:setup` gives it back.
+
+### The webhook
+
+`POST /api/telegram/webhook`. Telegram does not sign updates, so the webhook is
+registered with a secret that Telegram returns in `X-Telegram-Bot-Api-Secret-Token`,
+compared in constant time; with no secret or token configured every call is
+refused. Once the secret matches the route always answers 200, because an error
+answered with 500 makes Telegram deliver the same update again and again. A
+redelivery is recognised by its `update_id`, so a slow answer never ticks
+something twice. If handling fails, the person gets an apology rather than silence.
+
+### The month-end recap
+
+The cron `0 13 28-31 * *` (20:00 in Jakarta, from the 28th to the 31st) calls
+`scheduled()`, which sends only when tomorrow is the 1st — once a month, whatever
+the month's length — and records the month in `bot_state`, so a retry never sends
+it twice. Each person in `TELEGRAM_USERS` gets it, addressed by name: the month's
+totals, the checklists finished, the ones still open with what is left on them,
+anything written on more than one checklist, and what is already planned for next
+month. `rekap` in the chat shows the same thing any time.
+
+`GET /api/cron/monthly-recap` does the same for any other scheduler, with
+`CRON_SECRET` as a bearer token: `?dry=1` renders without sending, `?month=2026-11`
+picks a month, `?date=` pretends it is another day, `?force=1` sends again.
+Telegram only lets a bot message someone who has pressed Start; if one person
+cannot be reached, the others still get theirs.

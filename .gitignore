@@ -6,3 +6,5 @@ compare_lokalise.py
 .vercel
 .env*
 !.env.example
+.wrangler
+.dev.vars*

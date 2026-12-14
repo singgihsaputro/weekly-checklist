@@ -1,18 +1,27 @@
 import express from 'express'
 import { createClient } from '@libsql/client'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createStore } from './bot/store.js'
+import { createBot } from './bot/telegram.js'
 
-// .env.local in dev; on Vercel the platform injects the real env
+// .env.local in dev; on Cloudflare (or Vercel) the platform injects the real env
 try {
   process.loadEnvFile('.env.local')
 } catch {}
 
+// On Cloudflare Workers this file is imported by worker.js, which serves it
+// through node:http; static files come from Workers Assets, not from express.
+const ON_WORKERS = globalThis.navigator?.userAgent === 'Cloudflare-Workers'
+const HOSTED = ON_WORKERS || Boolean(process.env.VERCEL)
+
 // Turso in the cloud; a local SQLite file when no credentials are set.
 const db = createClient(
   process.env.TURSO_DATABASE_URL
-    ? { url: process.env.TURSO_DATABASE_URL, authToken: process.env.TURSO_AUTH_TOKEN }
+    ? { url: process.env.TURSO_DATABASE_URL.trim(), authToken: process.env.TURSO_AUTH_TOKEN?.trim() }
     : { url: `file:${process.env.DB_PATH || 'data.db'}` }
 )
+// the Telegram bot's checklists (bot/), in the same database
+const store = createStore(db)
 
 // The whole app is these two people. Google vouches for who someone is; this
 // list decides who is let in. Any other Google account is bounced at the callback.
@@ -220,6 +229,7 @@ const init = () =>
       )`
     )
     await absorbOldSholatTable()
+    await store.init()
   })().catch((e) => {
     ready = null
     throw e
@@ -248,9 +258,15 @@ const one = async (sql, args) => (await all(sql, args))[0]
 // ---- app -------------------------------------------------------------------
 
 const app = express()
-app.use(express.json())
 
-// express 4 drops async rejections on the floor, so every route goes through this
+app.use(express.json())
+// express 5 leaves req.body undefined when nothing was parsed; express 4 gave {}
+app.use((req, _, next) => {
+  req.body ??= {}
+  next()
+})
+
+// every route goes through this: one place for init() and for the 500 answer
 const route = (fn) => async (req, res) => {
   try {
     await init()
@@ -272,7 +288,7 @@ const auth = (fn) =>
 const cookieOpts = (maxAge) => ({
   httpOnly: true,
   sameSite: 'lax', // must survive the top-level redirect back from Google
-  secure: Boolean(process.env.VERCEL),
+  secure: HOSTED,
   maxAge,
   path: '/',
 })
@@ -714,34 +730,112 @@ const sendEmail = async ({ subject, text, html }) => {
   return to
 }
 
-// Vercel's scheduler calls this with the CRON_SECRET as a bearer token. No secret
-// configured means nobody gets in, including the scheduler.
+// Equal-length digests, so comparing them takes the same time whatever was sent.
+const sameSecret = (offered, secret) =>
+  timingSafeEqual(createHash('sha256').update(String(offered)).digest(), createHash('sha256').update(secret).digest())
+
+// A scheduler calls the cron routes with the CRON_SECRET as a bearer token. No
+// secret configured means nobody gets in, including the scheduler.
+const cronAllowed = (req) => {
+  const secret = env('CRON_SECRET')
+  return Boolean(secret) && sameSecret((req.headers.authorization || '').trim(), `Bearer ${secret}`)
+}
+
+const dailyReport = async (date) => {
+  const [rows, tasks] = await Promise.all([
+    all('SELECT * FROM routine WHERE date = ?', [date]),
+    all('SELECT * FROM tasks WHERE week = ?', [mondayOf(date)]),
+  ])
+  return buildReport({ date, rows, tasks })
+}
+
 app.get(
   '/api/cron/daily-report',
   route(async (req, res) => {
-    const secret = env('CRON_SECRET')
-    const offered = (req.headers.authorization || '').trim()
-    if (!secret || offered !== `Bearer ${secret}`) return res.sendStatus(401)
-
+    if (!cronAllowed(req)) return res.sendStatus(401)
     const date = isDate(req.query.date) ? req.query.date : today()
-    const week = mondayOf(date)
-    const [rows, tasks] = await Promise.all([
-      all('SELECT * FROM routine WHERE date = ?', [date]),
-      all('SELECT * FROM tasks WHERE week = ?', [week]),
-    ])
-    const report = buildReport({ date, rows, tasks })
-
+    const report = await dailyReport(date)
     // ?dry=1 renders it without sending, for checking the wording
     if (req.query.dry) return res.json({ date, ...report })
     res.json({ date, sent: await sendEmail(report) })
   })
 )
 
-// on Vercel the static build is served by the CDN, not by express
-if (!process.env.VERCEL) {
+// ---- the Telegram bot --------------------------------------------------------
+
+const bot = () =>
+  createBot({
+    store,
+    token: env('TELEGRAM_BOT_TOKEN'),
+    api: env('TELEGRAM_API'),
+    users: env('TELEGRAM_USERS'),
+    today,
+  })
+
+// Telegram signs nothing, so the webhook is registered with a secret that
+// Telegram echoes in a header on every call. Unset means the door is shut.
+app.post(
+  '/api/telegram/webhook',
+  route(async (req, res) => {
+    const secret = env('TELEGRAM_WEBHOOK_SECRET')
+    const offered = req.get('x-telegram-bot-api-secret-token') || ''
+    if (!secret || !env('TELEGRAM_BOT_TOKEN') || !sameSecret(offered, secret)) return res.sendStatus(401)
+    const b = bot()
+    try {
+      await b.handle(req.body)
+    } catch (e) {
+      console.error(e)
+      await b.apologise(req.body).catch((err) => console.error(err))
+    }
+    // always 200: an error answered with 500 would make Telegram resend it forever
+    res.json({ ok: true })
+  })
+)
+
+// The month-end recap. Cloudflare's cron calls scheduled() below; this route
+// is the same thing for any other scheduler, and for trying it by hand:
+// ?dry=1 renders without sending, ?month=YYYY-MM picks a month, ?date= pretends
+// it is another day, ?force=1 sends even if this month already had its recap.
+app.get(
+  '/api/cron/monthly-recap',
+  route(async (req, res) => {
+    if (!cronAllowed(req)) return res.sendStatus(401)
+    res.json(
+      await bot().monthEnd({
+        date: isDate(req.query.date) ? req.query.date : undefined,
+        month: /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : undefined,
+        dry: Boolean(req.query.dry),
+        force: Boolean(req.query.force),
+      })
+    )
+  })
+)
+
+// The 9pm email's schedule. It is paused: wrangler.jsonc does not list it. Add
+// it to "crons" there to send the email again.
+export const DAILY_REPORT_CRON = '0 14 * * *'
+
+// Cloudflare cron triggers land here (see wrangler.jsonc), with the schedule
+// that fired. Anything other than the daily report is the month-end recap,
+// which runs on the last few evenings of each month and sends only on the last.
+export const scheduled = async (cron) => {
+  await init()
+  if (cron === DAILY_REPORT_CRON) {
+    const date = today()
+    const sent = await sendEmail(await dailyReport(date))
+    console.log('daily report', date, sent.length)
+    return { date, sent }
+  }
+  const result = await bot().monthEnd()
+  console.log('monthly recap', JSON.stringify(result))
+  return result
+}
+
+// on Cloudflare and Vercel the static build is served by the platform, not by express
+if (!HOSTED) {
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static('dist'))
-    app.get('*', (_, res) => res.sendFile('index.html', { root: 'dist' }))
+    app.get('/{*path}', (_, res) => res.sendFile('index.html', { root: 'dist' }))
   }
   const port = process.env.PORT || 3001
   app.listen(port, () => console.log(`http://localhost:${port}`))
