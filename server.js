@@ -232,8 +232,8 @@ const init = () =>
         telegram_update_id INTEGER UNIQUE
       )`
     )
-    // Telegram delivery is at-least-once. Claiming update ids here suppresses
-    // duplicate confirmations when Telegram redelivers a webhook.
+    // Telegram delivery is at-least-once. Recording completed update ids here
+    // suppresses duplicate confirmations when Telegram redelivers a webhook.
     await db.execute(
       `CREATE TABLE IF NOT EXISTS telegram_updates (
         update_id INTEGER PRIMARY KEY,
@@ -688,21 +688,20 @@ app.post(
     const update = req.body
     if (!Number.isInteger(update?.update_id)) return res.json({ ok: true, ignored: true })
 
-    const claim = await db.execute({
+    if (await one('SELECT update_id FROM telegram_updates WHERE update_id = ?', [update.update_id]))
+      return res.json({ ok: true, duplicate: true })
+
+    const reply = await processTelegramUpdate(update)
+    // Mark the update processed only after processing succeeds. If the invocation
+    // dies earlier, Telegram's redelivery is allowed to do the work again; note
+    // insertion is idempotent through notes.telegram_update_id. The unique insert
+    // also makes the loser of a concurrent redelivery stay silent.
+    const recorded = await db.execute({
       sql: 'INSERT OR IGNORE INTO telegram_updates (update_id, received_at) VALUES (?, ?)',
       args: [update.update_id, new Date().toISOString()],
     })
-    if (claim.rowsAffected === 0) return res.json({ ok: true, duplicate: true })
-
-    try {
-      const reply = await processTelegramUpdate(update)
-      if (reply) await sendTelegram(reply.chatId, reply.text)
-    } catch (e) {
-      // Let Telegram retry real processing failures; saving is itself idempotent
-      // through notes.telegram_update_id.
-      await db.execute({ sql: 'DELETE FROM telegram_updates WHERE update_id = ?', args: [update.update_id] }).catch(() => {})
-      throw e
-    }
+    if (recorded.rowsAffected === 0) return res.json({ ok: true, duplicate: true })
+    if (reply) await sendTelegram(reply.chatId, reply.text)
     res.json({ ok: true })
   })
 )
