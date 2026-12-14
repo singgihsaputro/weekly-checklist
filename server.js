@@ -2,9 +2,10 @@ import express from 'express'
 import { createClient } from '@libsql/client'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 
-// .env.local in dev; on Vercel the platform injects the real env
+// .env.local in dev; on Vercel the platform injects the real env. Tests opt out
+// explicitly so local hosted credentials cannot make a smoke test write real data.
 try {
-  process.loadEnvFile('.env.local')
+  if (!process.env.CHECKLIST_SKIP_ENV_FILE) process.loadEnvFile('.env.local')
 } catch {}
 
 // Turso in the cloud; a local SQLite file when no credentials are set.

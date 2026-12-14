@@ -46,6 +46,7 @@ Object.assign(process.env, {
   DB_PATH: dbPath,
   PORT: '3399',
   APP_TZ: 'UTC',
+  CHECKLIST_SKIP_ENV_FILE: '1',
   SESSION_SECRET: 'test-secret-not-a-real-one',
   CRON_SECRET: 'test-cron-secret',
   GOOGLE_CLIENT_ID: CLIENT_ID,
