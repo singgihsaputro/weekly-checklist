@@ -31,6 +31,24 @@ export const SCHEMA = [
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  // Reminders the bot sends by itself: "setiap hari jam 05.30 buat teh hijau".
+  // chat_id is where it goes (the chat it was made in); days are weekday digits,
+  // 0 = Sunday ("0123456" is every day), and a one-off has a date instead.
+  // last_sent is the local date it last went out, so it goes out once a day.
+  `CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    time TEXT NOT NULL,             -- HH:MM, local (APP_TZ)
+    days TEXT NOT NULL DEFAULT '',
+    date TEXT,                      -- YYYY-MM-DD for a one-off
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    last_sent TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS reminders_chat ON reminders (chat_id)',
   // Telegram updates already handled, kept a week. Not just the highest one:
   // after a quiet week Telegram starts numbering again from a random point.
   `CREATE TABLE IF NOT EXISTS bot_updates (
@@ -51,8 +69,9 @@ export function createStore(db) {
   const one = async (sql, args) => (await all(sql, args))[0]
 
   const store = {
+    // one request rather than one per statement: the every-minute cron runs this
     async init() {
-      for (const sql of SCHEMA) await db.execute(sql)
+      await db.batch(SCHEMA.map((sql) => ({ sql, args: [] })), 'write')
     },
 
     // every checklist with its progress, oldest first
@@ -209,6 +228,65 @@ export function createStore(db) {
       const byId = new Map(lists.map((l) => [Number(l.id), { ...l, items: [] }]))
       for (const i of items) byId.get(Number(i.checklist_id))?.items.push(i)
       return ids.map((id) => byId.get(Number(id))).filter(Boolean)
+    },
+
+    // ---- reminders ----
+
+    // a chat's reminders that are still to come, earliest time first
+    async reminders(chat, today) {
+      return all(
+        `SELECT * FROM reminders WHERE chat_id = ? AND active = 1 AND (date IS NULL OR date >= ?)
+          ORDER BY time, id`,
+        [String(chat), today]
+      )
+    },
+
+    async reminder(id) {
+      return one('SELECT * FROM reminders WHERE id = ?', [id])
+    },
+
+    async addReminder({ chat, text, time, days, date, by, lastSent }) {
+      const at = now()
+      const { lastInsertRowid } = await db.execute({
+        sql: `INSERT INTO reminders (chat_id, text, time, days, date, created_by, last_sent, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [String(chat), text, time, days || '', date ?? null, by ?? null, lastSent ?? null, at, at],
+      })
+      return Number(lastInsertRowid)
+    },
+
+    // true when a reminder of this chat was removed
+    async removeReminder(id, chat) {
+      const r = await db.execute({ sql: 'DELETE FROM reminders WHERE id = ? AND chat_id = ?', args: [id, String(chat)] })
+      return r.rowsAffected > 0
+    },
+
+    // Reminders that could go out at this local date and time: not yet sent
+    // today and with their time reached. The caller checks the weekday.
+    async dueReminders(date, time) {
+      return all(
+        `SELECT * FROM reminders WHERE active = 1 AND time <= ? AND (last_sent IS NULL OR last_sent < ?)
+            AND (date IS NULL OR date = ?)`,
+        [time, date, date]
+      )
+    },
+
+    // true for whoever gets there first, so overlapping runs never send twice
+    async claimReminder(id, date) {
+      const r = await db.execute({
+        sql: 'UPDATE reminders SET last_sent = ?, updated_at = ? WHERE id = ? AND active = 1 AND (last_sent IS NULL OR last_sent < ?)',
+        args: [date, now(), id, date],
+      })
+      return r.rowsAffected > 0
+    },
+
+    // a send that failed: give the claim back so the next minute tries again
+    async releaseReminder(id, lastSent) {
+      await db.execute({ sql: 'UPDATE reminders SET last_sent = ? WHERE id = ?', args: [lastSent ?? null, id] })
+    },
+
+    async finishReminder(id) {
+      await db.execute({ sql: 'UPDATE reminders SET active = 0, updated_at = ? WHERE id = ?', args: [now(), id] })
     },
 
     // true the first time an update is seen, false for a redelivery

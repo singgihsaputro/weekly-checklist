@@ -6,7 +6,19 @@ import { createServer } from 'node:http'
 import { rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { findDate, findMonth, formatRupiah, itemRefs, lastDayOfMonth, parse, parseItems, parseUsers, rupiah } from './bot/parse.js'
+import {
+  findDate,
+  findMonth,
+  formatRupiah,
+  itemRefs,
+  lastDayOfMonth,
+  nextRun,
+  parse,
+  parseItems,
+  parseSchedule,
+  parseUsers,
+  rupiah,
+} from './bot/parse.js'
 
 // ---- the parser ----------------------------------------------------------------
 
@@ -75,6 +87,12 @@ assert.equal(parse('/cari@SingFamsBot beras').body, 'beras')
 assert.equal(intent('/start'), 'help')
 assert.equal(intent('rekap bulan lalu'), 'recap')
 assert.equal(intent('apa kabar'), 'unknown')
+assert.equal(intent('/jadwalkan setiap jam 05.30 buat teh hijau'), 'schedule')
+assert.equal(intent('ingetin setiap pagi jam 5 minum'), 'schedule', '"ingetin setiap ..." can only be a schedule')
+assert.equal(intent('ingatkan beli kado'), 'unknown', 'other reminders are for the AI')
+assert.equal(intent('jadwal'), 'reminders')
+assert.equal(intent('/jadwal@SingFamsBot'), 'reminders')
+assert.equal(intent('hapus jadwal 3'), 'delete')
 
 assert.deepEqual([...parseUsers(' 111:Pak Singgih, 222:Bu Titis,333 ,junk')], [
   ['111', 'Pak Singgih'],
@@ -92,6 +110,43 @@ assert.equal(rupiah('minyak 1,5 liter'), null)
 assert.equal(rupiah('pajak motor 2026'), null, 'nor is a year')
 assert.equal(rupiah('arisan 20.12.2026'), null, 'nor a date')
 assert.equal(formatRupiah(21065228), 'Rp 21.065.228')
+
+// ---- schedules ("jadwalkan setiap jam 05.30 buat teh hijau") ----------------------
+const sched = (s) => parseSchedule(s, T)
+assert.deepEqual(sched('setiap jam 05.30 buat teh hijau dan air cuka lemon madu'), {
+  ok: true, time: '05:30', days: '0123456', date: null, task: 'Buat teh hijau dan air cuka lemon madu',
+})
+assert.deepEqual(sched('setiap hari jam 5.30 WIB minum vitamin'), { ok: true, time: '05:30', days: '0123456', date: null, task: 'Minum vitamin' })
+assert.equal(sched('setiap senin dan kamis jam 18.00 olahraga').days, '14')
+assert.equal(sched("tiap Jum'at jam 11.30 sholat jumat").days, '5')
+assert.equal(sched('tiap hari kerja pukul 07:00 absen').days, '12345')
+assert.equal(sched('setiap akhir pekan jam 8 pagi bersih-bersih').days, '06')
+assert.equal(sched('setiap sabtu dan minggu jam 9 jalan pagi').days, '06', 'minggu in a list is Sunday')
+assert.equal(sched('setiap hari minggu jam 8 ibadah').days, '0')
+assert.deepEqual(sched('besok jam 07.00 antar Nana les'), { ok: true, time: '07:00', days: '', date: '2026-12-15', task: 'Antar Nana les' })
+assert.equal(sched('tanggal 20 desember jam 10 rapat').date, '2026-12-20')
+assert.equal(sched('setiap jam 5 sore tutup warung').time, '17:00', 'sore, malam and siang move a short hour to the afternoon')
+assert.equal(sched('setiap hari jam 7 malam makan').time, '19:00')
+assert.equal(sched('setiap hari jam 12 malam kunci pintu').time, '00:00')
+assert.equal(sched('setiap jam 5 pagi senam').time, '05:00')
+assert.equal(sched('setiap jam 05.30: buat teh hijau').task, 'Buat teh hijau', 'a colon after the time is a separator')
+assert.equal(sched('minum obat setiap malam jam 9 malam').task, 'Minum obat', '"setiap" may come after the task')
+assert.equal(sched('ingatkan saya setiap jam 6 pagi senam').task, 'Senam')
+assert.equal(sched('setiap hari jam 06.30 beli 2 botol air 1.5 liter').task, 'Beli 2 botol air 1.5 liter', 'quantities are not times')
+assert.equal(sched('setiap hari minum obat').error, 'time')
+assert.equal(sched('jam 05.30 minum obat').error, 'when', 'a time alone does not say when')
+assert.equal(sched('setiap jam 25.00 x').error, 'hour')
+assert.equal(sched('setiap jam 05.60 x').error, 'hour')
+assert.equal(sched('setiap jam 05.30').error, 'task')
+assert.equal(sched('setiap minggu jam 8 ibadah').error, 'minggu', '"setiap minggu" could be every week or every Sunday')
+assert.equal(sched(`setiap hari jam 5 ${'x'.repeat(201)}`).error, 'long')
+
+const rule = { days: '0123456', time: '05:30' }
+assert.equal(nextRun(rule, T, '04:00'), '2026-12-14', 'a time still ahead today is today')
+assert.equal(nextRun(rule, T, '05:30'), '2026-12-15', 'the minute itself has gone')
+assert.equal(nextRun({ days: '14', time: '18:00' }, T, '10:00'), '2026-12-14', 'Monday evening')
+assert.equal(nextRun({ days: '14', time: '18:00' }, T, '19:00'), '2026-12-17', 'then Thursday')
+assert.equal(nextRun({ days: '', date: '2026-12-20', time: '18:00' }, T, '19:00'), '2026-12-20')
 
 // ---- conversations through the webhook -------------------------------------------
 
@@ -164,14 +219,14 @@ async function say(text, { from = SINGGIH, chat = { id: from, type: 'private' },
   return { text: last.text, buttons: (last.reply_markup?.inline_keyboard || []).flat(), chat: last.chat_id }
 }
 
-async function tap(data, { from = SINGGIH, messageId = 1 } = {}) {
+async function tap(data, { from = SINGGIH, messageId = 1, chat = { id: from, type: 'private' } } = {}) {
   const before = calls.length
   const r = await post({
     update_id: ++updateId,
     callback_query: {
       id: `cb${updateId}`,
       from: { id: from, first_name: 'X' },
-      message: { message_id: messageId, chat: { id: from, type: 'private' } },
+      message: { message_id: messageId, chat },
       data,
     },
   })
@@ -444,6 +499,129 @@ try {
   r = await say('@SingFamsBot catat ini:\nberas\nminyak', { chat: group })
   assert.match(r.text, /Checklist <b>Catatan \d+ \S+<\/b> .+ dengan 2 item/, 'plain lines under "catat ini" are still items')
 
+  // ---- reminders: "jadwalkan setiap jam 05.30 buat teh hijau" -------------------------------
+  const remind = (q, auth = 'Bearer test-cron-secret') =>
+    fetch(`${base}/api/cron/reminders${q}`, { headers: auth ? { authorization: auth } : {} })
+  const ymd = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date(ms))
+  const tomorrow = ymd(Date.now() + 86400000)
+  const sentTo = (since) => calls.slice(since).filter((c) => c.method === 'sendMessage')
+
+  r = await say('/jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu')
+  assert.match(r.text, /Pengingat <code>#\d+<\/code> sudah dijadwalkan/)
+  assert.match(r.text, /⏰ <b>05\.30<\/b> · setiap hari/)
+  assert.match(r.text, /📝 Buat teh hijau dan air cuka lemon madu/)
+  assert.match(r.text, /Pertama kali: \w+, \d+ \w+ \d{4} pukul 05\.30/)
+  const tea = Number(r.text.match(/#(\d+)/)[1])
+  assert.match((await say('/jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu')).text, /sudah ada: <code>#\d+<\/code>/, 'the same reminder twice is one')
+
+  r = await say('/jadwalkan setiap senin dan kamis jam 18.00 olahraga', { chat: group })
+  assert.match(r.text, /⏰ <b>18\.00<\/b> · setiap Senin, Kamis/)
+  const gym = Number(r.text.match(/#(\d+)/)[1])
+  r = await say('/jadwalkan besok jam 07.00 antar Nana les')
+  assert.match(r.text, new RegExp(`sekali, .+\\n.*\\n\\nPertama kali: .+ pukul 07\\.00`))
+
+  r = await say('jadwal')
+  assert.match(r.text, /Pengingat terjadwal di chat ini/)
+  assert.match(r.text, new RegExp(`⏰ <b>05\\.30</b> · setiap hari  <code>#${tea}</code>\\n   Buat teh hijau dan air cuka lemon madu`))
+  assert.match(r.text, /Antar Nana les/)
+  assert.doesNotMatch(r.text, /Olahraga/, "another chat's reminders are not listed here")
+  assert.match((await say('/jadwal@SingFamsBot', { chat: group })).text, /Olahraga/)
+  assert.doesNotMatch((await say('/jadwal', { chat: group })).text, /teh hijau/)
+  assert.match((await say('lihat jadwal')).text, /teh hijau/)
+  assert.match((await say('daftar jadwal')).text, /teh hijau/)
+
+  // a message that is not a reminder gets said what is missing
+  assert.match((await say('jadwalkan setiap hari minum obat')).text, /belum menemukan jamnya/)
+  assert.match((await say('jadwalkan jam 05.30 minum obat')).text, /belum tahu kapan/)
+  assert.match((await say('jadwalkan setiap jam 25.00 x')).text, /jamnya tidak valid/)
+  assert.match((await say('jadwalkan setiap jam 05.30')).text, /apa yang harus diingatkan/)
+  assert.match((await say('jadwalkan setiap minggu jam 8 ibadah')).text, /"setiap minggu" belum jelas/)
+  assert.match((await say('/jadwalkan')).text, /Mau diingatkan apa, dan kapan\?/)
+  assert.match((await say('jadwalkan hari ini jam 00.00 sholat tahajud')).text, /sudah lewat/, 'a one-off whose time has gone is refused')
+  assert.match((await say('/jadwalkan setiap jam 05.30 x', { from: STRANGER })).text, /hanya melayani keluarga/, 'a stranger cannot schedule')
+  assert.doesNotMatch((await say('jadwal')).text, / x\n/, 'and nothing was saved')
+  r = await say('catat jadwal piket: ani, budi')
+  assert.match(r.text, /Checklist <b>Jadwal piket<\/b>/, 'a checklist called "jadwal ..." is still a checklist')
+  r = await say('buat jadwal setiap jam 5 sore tutup warung')
+  assert.match(r.text, /Pengingat <code>#\d+<\/code> sudah dijadwalkan[\s\S]*17\.00/, '"buat jadwal ..." works when it reads as a reminder')
+
+  // the every-minute scheduler
+  assert.equal((await remind('?at=2030-01-07T05:30', null)).status, 401, 'the route needs its secret')
+  const idle = await scheduled('* * * * *')
+  assert.equal(typeof idle.due, 'number', "Cloudflare's every-minute cron runs the reminders")
+  assert.equal((await (await remind('?at=2030-01-07T05:29')).json()).due, 0, 'a minute early sends nothing')
+  const preview = await (await remind('?at=2030-01-07T05:30&dry=1')).json()
+  assert.deepEqual(preview.would.map((w) => w.text), ['Buat teh hijau dan air cuka lemon madu'], 'dry run lists what would go out (Monday 05.30)')
+
+  before = calls.length
+  let ran = await (await remind('?at=2030-01-07T05:30')).json()
+  assert.equal(ran.sent, 1)
+  let alert = sentTo(before)
+  assert.equal(alert.length, 1)
+  assert.equal(String(alert[0].body.chat_id), String(SINGGIH), 'it goes to the chat it was made in')
+  assert.equal(
+    alert[0].body.text,
+    '⏰ <b>Pengingat · 05.30</b>\nBuat teh hijau dan air cuka lemon madu\n<i>setiap hari · dijadwalkan Pak Singgih</i>'
+  )
+  assert.equal(alert[0].body.reply_markup.inline_keyboard[0][0].callback_data, `rd:${tea}`)
+  assert.equal((await (await remind('?at=2030-01-07T05:30')).json()).sent, 0, 'once a day: the same minute again')
+  assert.equal((await (await remind('?at=2030-01-07T05:31')).json()).sent, 0, 'and the next minute')
+
+  before = calls.length
+  ran = await (await remind('?at=2030-01-07T18:00')).json()
+  assert.equal(ran.sent, 1, 'Monday evening: the weekday reminder')
+  alert = sentTo(before)
+  assert.equal(String(alert[0].body.chat_id), String(group.id), 'to the group it was made in')
+  assert.match(alert[0].body.text, /Olahraga\n<i>setiap Senin, Kamis · dijadwalkan Pak Singgih<\/i>/)
+  assert.equal((await (await remind('?at=2030-01-08T05:30')).json()).sent, 1, 'Tuesday: the daily one again')
+  assert.equal((await (await remind('?at=2030-01-08T18:00')).json()).due, 0, 'but not the Monday and Thursday one')
+  assert.equal((await (await remind('?at=2030-01-09T06:14')).json()).sent, 1, '44 minutes late is still sent')
+  assert.equal((await (await remind('?at=2030-01-10T06:15')).json()).due, 0, '45 minutes late is skipped, not sent hours later')
+  assert.equal((await (await remind('?at=2030-01-10T18:00')).json()).sent, 1, 'Thursday evening: the weekday one')
+
+  failNext = (m) => m === 'sendMessage'
+  ran = await (await remind('?at=2030-01-11T05:30')).json()
+  assert.deepEqual([ran.sent, ran.failed], [0, 1], 'a failed send is reported')
+  ran = await (await remind('?at=2030-01-11T05:31')).json()
+  assert.equal(ran.sent, 1, 'and tried again the next minute')
+
+  out = await tap(`rd:${tea}`)
+  assert.equal(
+    out.find((c) => c.method === 'editMessageText').body.text,
+    '✅ <s>Buat teh hijau dan air cuka lemon madu</s>\n<i>Sudah — Pak Singgih</i>',
+    'the Sudah button records who did it'
+  )
+  assert.match(out.find((c) => c.method === 'answerCallbackQuery').body.text, /Sudah/)
+
+  // a one-off goes out once and is done
+  ran = await (await remind(`?at=${tomorrow}T07:00`)).json()
+  assert.equal(ran.sent, 1)
+  assert.match(sentTo(calls.length - 1)[0].body.text, /Antar Nana les\n<i>sekali, /)
+  assert.equal((await (await remind(`?at=${tomorrow}T07:01`)).json()).due, 0)
+  assert.doesNotMatch((await say('jadwal')).text, /Antar Nana les/, 'it leaves the list once sent')
+
+  // taking them off
+  assert.match((await say(`hapus jadwal ${gym}`)).text, /tidak menemukan pengingat/, "one chat cannot remove another's")
+  assert.match((await say('/jadwal', { chat: group })).text, /Olahraga/)
+  assert.match((await say(`/hapus jadwal #${gym}`, { chat: group })).text, /Pengingat <b>Olahraga<\/b> \(18\.00 · setiap Senin, Kamis\) sudah saya hapus/)
+  assert.match((await say('/jadwal', { chat: group })).text, /Belum ada pengingat terjadwal/)
+  await say('jadwalkan setiap hari jam 06.00 minum vitamin')
+  await say('jadwalkan setiap hari jam 21.00 minum obat')
+  assert.match((await say('hapus jadwal minum')).text, /Ada beberapa pengingat yang cocok[\s\S]*vitamin[\s\S]*obat/, 'a loose name that fits two asks which')
+  assert.match((await say('hapus jadwal vitamin')).text, /Pengingat <b>Minum vitamin<\/b> .* sudah saya hapus/)
+  assert.match((await say('hapus jadwal teh hijau')).text, /Pengingat <b>Buat teh hijau dan air cuka lemon madu<\/b> .* sudah saya hapus/)
+  assert.match((await say('hapus jadwal teh hijau')).text, /tidak menemukan/)
+  assert.equal((await (await remind('?at=2030-01-12T05:30')).json()).due, 0, 'a removed reminder never goes out')
+
+  // at most 30 in a chat
+  let made = 0
+  for (; made < 40; made++) {
+    const x = await say(`jadwalkan setiap hari jam 10.${String(made).padStart(2, '0')} tugas ${made}`)
+    if (/paling banyak 30 pengingat/.test(x.text)) break
+  }
+  const kept = (await say('jadwal')).text.match(/<code>#\d+<\/code>/g).length
+  assert.equal(kept, 30, 'the limit is 30 in a chat')
+
   // ---- the AI, through a stand-in for Workers AI's env.AI ------------------------------------
   const ai = {
     calls: [],
@@ -534,6 +712,19 @@ try {
   r = await say('@SingFamsBot masih ada yang belum dibeli?', { chat: group })
   assert.match(r.text, /^🤖 Yang belum dibeli/, 'in the group, an @mention reaches the AI')
   assert.equal(asked().input.messages[1].content, 'masih ada yang belum dibeli?', 'without the @mention')
+
+  // the AI turns a spoken reminder into a schedule, and asks before deleting one
+  aiSays('command', 'jadwalkan setiap hari jam 05.30 minum vitamin')
+  r = await say('@SingFamsBot ingetin tiap pagi jam setengah enam minum vitamin', { chat: group })
+  assert.match(r.text, /Saya artikan:<\/i> <code>jadwalkan setiap hari jam 05\.30 minum vitamin<\/code>/)
+  assert.match(r.text, /Pengingat <code>#\d+<\/code> sudah dijadwalkan[\s\S]*05\.30[\s\S]*Minum vitamin/)
+  assert.match(asked().input.messages[0].content, /jadwalkan setiap hari jam 05\.30/, 'the AI is told about the command')
+  aiSays('command', 'hapus jadwal minum vitamin')
+  r = await say('@SingFamsBot vitaminnya gak usah diingetin lagi', { chat: group })
+  assert.match(r.text, /Maksud Pak Singgih: <code>hapus jadwal minum vitamin<\/code>\?/, 'a delete from the AI asks first')
+  assert.match((await say('/jadwal', { chat: group })).text, /Minum vitamin/, 'nothing is removed before the yes')
+  out = await tap(button(r, /Ya, jalankan/).callback_data, { chat: group })
+  assert.match(out.find((c) => c.method === 'sendMessage').body.text, /Pengingat <b>Minum vitamin<\/b> .* sudah saya hapus/)
 
   const asks = ai.calls.length
   process.env.AI_MODEL = 'off'

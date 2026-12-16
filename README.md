@@ -357,6 +357,7 @@ Kept by `bot/store.js` in the same database, and created on boot like the rest.
 | `checklists` | `name`, `date` (`YYYY-MM-DD` in `APP_TZ`), `created_by` (how the bot addressed whoever wrote it), `created_at`, `updated_at` |
 | `checklist_items` | `checklist_id`, `position`, `text`, `done` 0/1, `done_by`, `done_at`, `created_at`, `updated_at` |
 | `bot_state` | `key` → `value`: each chat's current checklist (`last:<chat>`), and the months whose recap went out (`recap:YYYY-MM`) |
+| `reminders` | `chat_id` (where it is sent: the chat it was made in), `text`, `time` (`HH:MM` in `APP_TZ`), `days` (weekday digits, 0 = Sunday, `0123456` = every day) or `date` for a one-off, `active`, `created_by`, `last_sent` (the local date it last went out) |
 | `bot_updates` | the Telegram `update_id`s handled in the last week, so a redelivery runs once. A set rather than the highest number seen: after a quiet week Telegram restarts its numbering at a random point |
 
 Deleting a checklist deletes its items in the same batch. Item numbers are not
@@ -532,6 +533,7 @@ thing. What those rules cannot read goes to an AI on Cloudflare Workers AI (see
 | remove | `hapus telur dari belanja bulanan` · `hapus yang sudah dicentang` · `hapus checklist belanja bulanan` (asks first) |
 | find | `cari beras` — items and checklist names, in every month |
 | recap | `rekap` · `rekap bulan lalu` · `rekap november 2026` |
+| remind at a time | `jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu` · `jadwalkan setiap senin dan kamis jam 18.00 olahraga` · `jadwalkan besok jam 07.00 antar Nana les` · `jadwal` lists them · `hapus jadwal 2` (see *Reminders*) |
 | help | `/start` or `bantuan` |
 | or just say it | `ingetin beli kado ultah Byuna minggu depan` · `masih ada yang belum dibeli?` · `berapa total cicilan bulan ini?` (read by the AI) |
 
@@ -672,6 +674,62 @@ refused. Once the secret matches the route always answers 200, because an error
 answered with 500 makes Telegram deliver the same update again and again. A
 redelivery is recognised by its `update_id`, so a slow answer never ticks
 something twice. If handling fails, the person gets an apology rather than silence.
+
+### Reminders
+
+`/jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu` saves a
+reminder, and at 05.30 every day the bot sends it to the chat it was made in:
+
+> ⏰ **Pengingat · 05.30**
+> Buat teh hijau dan air cuka lemon madu
+> *setiap hari · dijadwalkan Pak Singgih*  `[✅ Sudah]`
+
+Tapping *Sudah* turns the message into a record of who did it. Made in a private
+chat, only that person gets it; made in the family group, the group does.
+
+A message is *the time*, *when it repeats* and *what*, in any order:
+
+| when | write | days |
+|---|---|---|
+| every day | `setiap jam 05.30 …` · `setiap hari jam 5 …` · `… setiap pagi jam 5` | all |
+| weekdays | `setiap senin dan kamis jam 18.00 …` · `tiap jumat jam 11.30 …` | those |
+| working days, weekend | `setiap hari kerja jam 07.00 …` · `setiap akhir pekan jam 8 …` | Mon–Fri, Sat–Sun |
+| once | `besok jam 07.00 …` · `tanggal 20 desember jam 10 …` · `hari ini jam 21.00 …` | that date, then it is done |
+
+Times are `jam 5`, `jam 05.30`, `pukul 05:30` or a bare `05.30`; *pagi*, *siang*,
+*sore* and *malam* after the hour move it to the right half of the day (`jam 5 sore`
+is 17.00, `jam 7 malam` 19.00). `setiap minggu` is asked about, since it could mean
+every week or every Sunday: write `setiap hari minggu`. The AI also writes these for
+free sentences (`ingetin tiap pagi jam setengah enam minum vitamin`). A reminder for
+a day without a time (`ingetin beli kado minggu depan`) is still a checklist.
+
+`jadwal` lists the chat's reminders with their numbers (`#4`), and `hapus jadwal 4`
+or `hapus jadwal teh hijau` removes one. A chat only sees and removes its own, there
+are at most 30 per chat, and the same reminder twice is one. A slot of today that has
+already passed is not sent late: the first one is the next. If the AI proposes
+deleting a reminder, it asks first.
+
+**How it is sent.** The cron `* * * * *` (every minute; see `wrangler.jsonc`) calls
+`scheduled()`, which asks the database for the reminders whose time has come and
+that have not gone out today, and sends them. Each is claimed with one `UPDATE` on
+`last_sent` before it is sent, so two overlapping runs never send twice, and a send
+that fails gives the claim back, so the next minute tries again. A reminder goes out
+up to 45 minutes late (the scheduler was late); past that its slot is skipped, never
+sent hours afterwards. A minute with nothing due costs one small read.
+
+Workers Free allows this, from Cloudflare's limits page: cron triggers as often as
+every minute, 5 cron triggers per account (this Worker uses 2, so count any others
+on the account), 10 ms of CPU per cron run, and about 1,440 runs a day against the
+100,000 requests. Waiting for Turso or Telegram is not CPU. To stay under 10 ms the
+every-minute run creates only the bot's tables (in a single request) and then makes
+one query; if the logs ever show *Exceeded CPU Limit* on it, the Workers Paid plan
+has 30 seconds.
+
+`GET /api/cron/reminders` does the same for any other scheduler, with `CRON_SECRET`
+as a bearer token: `?dry=1` lists what would go out without sending, and
+`?at=2026-12-17T05:30` pretends it is that local date and time. After deploying,
+`npm run bot:setup` adds `/jadwal` and `/jadwalkan` to the bot's command menu;
+typing them works without it.
 
 ### The month-end recap
 

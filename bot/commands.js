@@ -6,23 +6,41 @@
 import {
   addMonths,
   cut,
+  dayOfWeek,
   findDate,
   findMonth,
   formatRupiah,
   isListLine,
   itemRefs,
+  nextRun,
   norm,
   parse,
   parseItems,
+  parseSchedule,
   PREAMBLE,
   rupiah,
   tidy,
+  toMinutes,
   trailingNumbers,
 } from './parse.js'
-import { checklistView, esc, help, listOverview, longDate, monthName, monthlyRecap, searchResults, shortDate } from './messages.js'
+import {
+  checklistView,
+  esc,
+  help,
+  hhmm,
+  listOverview,
+  longDate,
+  monthName,
+  monthlyRecap,
+  reminderList,
+  scheduleLabel,
+  searchResults,
+  shortDate,
+} from './messages.js'
 
 const MAX_ITEMS = 100
 const MAX_NAME = 100
+const MAX_REMINDERS = 30
 
 const LIST_WORD = /^(?:checklist|cheklist|ceklist|ceklis|list|catatan|catetan)\s+/i
 const THIS_ONE = /^(?:ini|itu|tadi|terakhir|yang tadi|yg tadi|yang terakhir|yang ini)$/i
@@ -212,6 +230,11 @@ async function create(cmd, ctx) {
   if (/^(?:rekap|ringkasan|laporan)\b/i.test(body)) return recap({ ...cmd, body: body.replace(/^\S+\s*/, '') }, ctx)
   if (!body)
     return { text: 'Mau mencatat apa? Contoh:\n<code>catat Belanja Bulanan 20 Desember: beras, minyak goreng, telur</code>' }
+
+  // "buat jadwal setiap jam 5 ...": a reminder, when what follows reads as one;
+  // otherwise "jadwal" is just the start of a checklist's name
+  const sched = body.match(/^(?:jadwal|pengingat)\s+(\S.*)$/is)
+  if (sched && parseSchedule(sched[1], ctx.today).ok) return schedule({ ...cmd, body: sched[1] }, ctx)
 
   let header = body
   let rest = ''
@@ -434,6 +457,10 @@ async function remove(cmd, ctx) {
   }
   if (!body) return { text: 'Mau menghapus apa? Contoh: <code>hapus telur dari belanja bulanan</code> atau <code>hapus checklist belanja bulanan</code>' }
 
+  // "hapus jadwal 3": a reminder, not an item
+  const sched = body.match(/^(?:jadwal|pengingat)\s+(\S.*)$/is)
+  if (sched) return removeReminder(sched[1], ctx)
+
   // "hapus yang sudah dicentang (dari belanja)"
   const ticked = body.match(
     /^(?:semua\s+)?(?:item\s+)?(?:yang|yg)?\s*(?:sudah|udah)?\s*(?:di)?(?:centang|ceklis|selesai|tercentang|beres)(?:\s+(?:di|dari|pada)\s+(.+))?$/i
@@ -528,6 +555,7 @@ async function show(cmd, ctx) {
   const body = cmd.body
   if (!body) return overview(ctx)
   if (THIS_ONE.test(body)) return ctx.last ? view(ctx.last, ctx) : overview(ctx)
+  if (/^(?:jadwal|pengingat)$/i.test(body)) return reminders(cmd, ctx)
   const when = await byWhen(body, ctx)
   if (when) return when
   const r = await resolve(body, ctx)
@@ -539,6 +567,7 @@ async function show(cmd, ctx) {
 async function list(cmd, ctx) {
   const body = cmd.body
   if (!body || /^(?:checklist|semua|semuanya|lengkap)$/i.test(body)) return overview(ctx)
+  if (/^(?:jadwal|pengingat)$/i.test(body)) return reminders(cmd, ctx)
   if (/^(?:yang\s+|yg\s+)?belum\s+(?:selesai|tuntas|beres|dicentang)$/i.test(body)) return overview(ctx, { openOnly: true })
   const when = await byWhen(body, ctx)
   if (when) return when
@@ -583,8 +612,88 @@ async function unknown(cmd, ctx) {
   }
 }
 
+// ---- reminders: "jadwalkan setiap jam 05.30 buat teh hijau" ----------------------
+// They are saved here; bot/telegram.js sends them when the time comes.
+
+const SCHEDULE_EXAMPLE = '<code>jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu</code>'
+
+const WHY = {
+  time: 'saya belum menemukan jamnya. Tulis jamnya, misalnya <b>jam 05.30</b>.',
+  hour: 'jamnya tidak valid. Jam 0–23 dan menit 0–59, misalnya <b>jam 05.30</b>.',
+  when: 'saya belum tahu kapan harus mengingatkan. Tulis <b>setiap hari</b>, <b>setiap senin dan kamis</b>, <b>setiap hari kerja</b>, atau tanggalnya, misalnya <b>besok</b>.',
+  task: 'apa yang harus diingatkan? Tulis kegiatannya setelah jam dan harinya.',
+  minggu: '"setiap minggu" belum jelas. Tulis harinya, misalnya <b>setiap hari minggu</b> atau <b>setiap senin</b>.',
+  long: 'pengingatnya terlalu panjang. Paling banyak 200 huruf.',
+}
+
+const noChat = { text: 'Maaf, pengingat hanya bisa dipakai dari chat Telegram.' }
+
+async function schedule(cmd, ctx) {
+  if (ctx.chat === undefined) return noChat
+  if (!cmd.body) return { text: `Mau diingatkan apa, dan kapan? Contoh:\n${SCHEDULE_EXAMPLE}` }
+
+  const p = parseSchedule(cmd.body, ctx.today)
+  if (!p.ok)
+    return { text: `Maaf, ${esc(ctx.who)}, ${WHY[p.error]}\nContoh: ${SCHEDULE_EXAMPLE}`, miss: true }
+
+  const nowTime = ctx.time || '00:00'
+  if (p.date && (p.date < ctx.today || (p.date === ctx.today && toMinutes(p.time) <= toMinutes(nowTime))))
+    return { text: `Maaf, ${esc(ctx.who)}, jam ${hhmm(p.time)} pada ${longDate(p.date)} sudah lewat.` }
+
+  const mine = await ctx.store.reminders(ctx.chat, ctx.today)
+  const same = mine.find((r) => r.time === p.time && r.days === p.days && (r.date || '') === (p.date || '') && norm(r.text) === norm(p.task))
+  if (same) return { text: `Pengingat itu sudah ada: <code>#${same.id}</code> ${hhmm(same.time)} · ${scheduleLabel(same)}.` }
+  if (mine.length >= MAX_REMINDERS)
+    return { text: `Maaf, satu chat paling banyak ${MAX_REMINDERS} pengingat. Hapus yang tidak dipakai dengan <b>hapus jadwal &lt;nomor&gt;</b>.` }
+
+  // a slot of today that has already gone by is not sent late: it starts at the next one
+  const first = nextRun(p, ctx.today, nowTime)
+  const passedToday = !p.date && p.days.includes(String(dayOfWeek(ctx.today))) && first !== ctx.today
+  const id = await ctx.store.addReminder({
+    chat: ctx.chat,
+    text: p.task,
+    time: p.time,
+    days: p.days,
+    date: p.date,
+    by: ctx.who,
+    lastSent: passedToday ? ctx.today : null,
+  })
+  return {
+    text: [
+      `✅ Siap, ${esc(ctx.who)}. Pengingat <code>#${id}</code> sudah dijadwalkan:`,
+      `⏰ <b>${hhmm(p.time)}</b> · ${scheduleLabel(p)}`,
+      `📝 ${esc(p.task)}`,
+      '',
+      `Pertama kali: ${longDate(first)} pukul ${hhmm(p.time)}, dikirim ke chat ini.`,
+      '<i>Lihat semuanya: jadwal · Hapus: hapus jadwal ' + id + '</i>',
+    ].join('\n'),
+  }
+}
+
+async function reminders(cmd, ctx) {
+  if (ctx.chat === undefined) return noChat
+  return reminderList(await ctx.store.reminders(ctx.chat, ctx.today))
+}
+
+// "hapus jadwal 3" or "hapus jadwal teh hijau": only this chat's own reminders
+async function removeReminder(ref, ctx) {
+  if (ctx.chat === undefined) return noChat
+  const r = tidy(ref).replace(/^(?:no\.?|nomor|#)\s*/i, '')
+  const mine = await ctx.store.reminders(ctx.chat, ctx.today)
+  const hits = /^\d+$/.test(r) ? mine.filter((x) => Number(x.id) === Number(r)) : mine.filter((x) => norm(x.text).includes(norm(r)))
+  if (!hits.length)
+    return { text: `Maaf, ${esc(ctx.who)}, saya tidak menemukan pengingat "<b>${esc(r)}</b>" di chat ini.\nKetik <b>jadwal</b> untuk melihat daftarnya.` }
+  if (hits.length > 1)
+    return reminderList(hits, { title: `Ada beberapa pengingat yang cocok dengan "<b>${esc(r)}</b>". Sebutkan nomornya, misalnya <code>hapus jadwal ${hits[0].id}</code>:` })
+  const [one] = hits
+  await ctx.store.removeReminder(one.id, ctx.chat)
+  return { text: `🗑 Pengingat <b>${esc(one.text)}</b> (${hhmm(one.time)} · ${scheduleLabel(one)}) sudah saya hapus.` }
+}
+
 const HANDLERS = {
   help: (cmd, ctx) => help(ctx.who, { ai: Boolean(ctx.ai?.configured) }),
+  schedule,
+  reminders,
   create,
   add,
   check: (cmd, ctx) => tick(cmd, ctx, true),
@@ -754,6 +863,12 @@ export async function press(data, ctx) {
     }
   }
   if (kind === 'dn') return { edit: { text: 'Baik, checklist tidak jadi dihapus.' } }
+  // "✅ Sudah" under a reminder: the message turns into a record of who did it
+  if (kind === 'rd') {
+    const r = await store.reminder(id)
+    if (!r) return { toast: 'Pengingat ini sudah dihapus.' }
+    return { edit: { text: `✅ <s>${esc(r.text)}</s>\n<i>Sudah — ${esc(ctx.who)}</i>` }, toast: '✅ Sudah' }
+  }
   // the yes or no to a delete the AI proposed
   if (kind === 'ai') {
     const key = `ai:${arg}`

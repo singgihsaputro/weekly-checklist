@@ -248,6 +248,14 @@ const init = () =>
     throw e
   }))
 
+// The bot's tables on their own, for the every-minute reminder cron
+let botReady
+const initBot = () =>
+  (botReady ??= store.init().catch((e) => {
+    botReady = null
+    throw e
+  }))
+
 // The prayers used to live in their own table, one row per prayer. They are just
 // twelve routines now. Copy them across once and rename the old table rather than
 // dropping it, so the original rows are still there if this turns out wrong.
@@ -783,6 +791,15 @@ export const useAI = (binding) => {
   aiBinding = binding || null
 }
 
+// the local date and time of day, read from one instant so they cannot straddle midnight
+const clock = () => {
+  const now = new Date()
+  return {
+    date: new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(now),
+    time: new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now),
+  }
+}
+
 const bot = () =>
   createBot({
     store,
@@ -790,6 +807,7 @@ const bot = () =>
     api: env('TELEGRAM_API'),
     users: env('TELEGRAM_USERS'),
     today,
+    clock,
     ai: createAI({ binding: aiBinding, model: env('AI_MODEL') }),
   })
 
@@ -832,14 +850,39 @@ app.get(
   })
 )
 
+// The reminders people scheduled in Telegram ("jadwalkan setiap jam 05.30 ..."):
+// Cloudflare's every-minute cron sends the ones that are due. This route does
+// the same for any other scheduler, and for trying it by hand: ?dry=1 lists what
+// would go out, ?at=2026-12-17T05:30 pretends it is that local date and time.
+app.get(
+  '/api/cron/reminders',
+  route(async (req, res) => {
+    if (!cronAllowed(req)) return res.sendStatus(401)
+    const [date, time] = String(req.query.at || '').split('T')
+    const at = isDate(date) && /^([01]\d|2[0-3]):[0-5]\d$/.test(time || '') ? { date, time } : undefined
+    res.json(await bot().remind({ at, dry: Boolean(req.query.dry) }))
+  })
+)
+
 // The 9pm email's schedule. It is paused: wrangler.jsonc does not list it. Add
 // it to "crons" there to send the email again.
 export const DAILY_REPORT_CRON = '0 14 * * *'
 
+// The reminders' schedule: every minute, see "triggers" in wrangler.jsonc.
+export const REMINDERS_CRON = '* * * * *'
+
 // Cloudflare cron triggers land here (see wrangler.jsonc), with the schedule
-// that fired. Anything other than the daily report is the month-end recap,
-// which runs on the last few evenings of each month and sends only on the last.
+// that fired. The every-minute one sends due reminders and the daily report is
+// the 9pm email; anything else is the month-end recap, which runs on the last
+// few evenings of each month and sends only on the last.
 export const scheduled = async (cron) => {
+  if (cron === REMINDERS_CRON) {
+    // the hottest path, with 10 ms of CPU on Workers Free: only the bot's tables, not the app's
+    await initBot()
+    const result = await bot().remind()
+    if (result.sent || result.failed) console.log('reminders', JSON.stringify(result))
+    return result
+  }
   await init()
   if (cron === DAILY_REPORT_CRON) {
     const date = today()

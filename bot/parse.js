@@ -266,6 +266,120 @@ export function rupiah(text) {
 // 21065228 -> "Rp 21.065.228"
 export const formatRupiah = (n) => `Rp ${String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.')}`
 
+// ---- schedules -------------------------------------------------------------
+
+// "setiap jam 05.30 buat teh hijau": the time of day, when it repeats (or the one
+// date it is for) and what to be reminded of. Days are digits, 0 = Sunday, so
+// "12345" is every working day and "0123456" every day.
+
+export const ALL_DAYS = '0123456'
+export const dayOfWeek = (date) => utc(date).getUTCDay()
+
+export const toMinutes = (hhmm) => {
+  const [h, m] = hhmm.split(':').map(Number)
+  return h * 60 + m
+}
+
+const DAY_RE = String.raw`senin|selasa|rabu|kamis|jum['’]?at|sabtu|minggu|ahad`
+const DOW = { minggu: 0, ahad: 0, senin: 1, selasa: 2, rabu: 3, kamis: 4, jumat: 5, sabtu: 6 }
+const PART = String.raw`(?:\s*wib)?(?:\s+(pagi|siang|sore|malam)(?!\w))?`
+// "jam 5", "pukul 05.30", "jam 5 sore"; or a bare "05.30" / "5:30", which needs its minutes
+const TIME_JAM = new RegExp(String.raw`(?<!\w)(?:jam|pukul|pkl)\.?\s*(\d{1,2})(?:[.:](\d{2}))?(?!\d)${PART}`, 'i')
+const TIME_BARE = new RegExp(String.raw`(?<![\d.:/-])(\d{1,2})[.:](\d{2})(?![\d./-])${PART}`, 'i')
+const WEEKLIST = new RegExp(
+  String.raw`(?<!\w)(?:setiap|tiap|stiap)\s+(hari\s+)?((?:(?:${DAY_RE})(?!\w)(?:\s*(?:,|&|/|dan|atau)\s*|\s+|$))+)`,
+  'i'
+)
+
+// "jam 5 sore" is 17:00, "jam 7 malam" 19:00, "jam 5 pagi" 05:00
+function hour24(h, part) {
+  if (!part || h > 12) return h
+  switch (part.toLowerCase()) {
+    case 'pagi': return h === 12 ? 0 : h
+    case 'siang': return h >= 1 && h <= 5 ? h + 12 : h
+    case 'sore': return h >= 1 && h <= 11 ? h + 12 : h
+    default: return h === 12 ? 0 : h >= 6 && h <= 11 ? h + 12 : h // malam
+  }
+}
+
+// -> { ok: true, time: 'HH:MM', days, date, task } (date is for a one-off, days
+// for a repeating one), or { ok: false, error } with error one of time, hour,
+// when, task, minggu or long
+export function parseSchedule(text, today) {
+  let s = tidy(text)
+    .replace(/^(?:ingatkan|ingetin|ingatin)\s+/i, '')
+    .replace(/^(?:saya|aku|kami|kita)\s+/i, '')
+  const cutOut = (m) => {
+    s = tidy(s.slice(0, m.index) + ' ' + s.slice(m.index + m[0].length))
+  }
+
+  const found = TIME_JAM.exec(s) || TIME_BARE.exec(s)
+  if (!found) return { ok: false, error: 'time' }
+  const minute = found[2] === undefined ? 0 : Number(found[2])
+  if (Number(found[1]) > 23 || minute > 59) return { ok: false, error: 'hour' }
+  const hour = hour24(Number(found[1]), found[3])
+  cutOut(found)
+
+  let days = null
+  let m = /(?<!\w)(?:setiap|tiap|stiap)\s+hari\s+kerja(?!\w)/i.exec(s)
+  if (m) days = '12345'
+  if (!m) {
+    m = /(?<!\w)(?:setiap|tiap|stiap)\s+(?:akhir\s+pekan|weekend)(?!\w)/i.exec(s)
+    if (m) days = '06'
+  }
+  if (!m) {
+    m = WEEKLIST.exec(s)
+    if (m) {
+      const names = m[2].toLowerCase().match(new RegExp(DAY_RE, 'g'))
+      // "setiap minggu" means every week or every Sunday, so it is asked about
+      if (names.length === 1 && names[0] === 'minggu' && !m[1]) return { ok: false, error: 'minggu' }
+      days = [...new Set(names.map((n) => DOW[n.replace(/['’]/g, '')]))].sort().join('')
+    }
+  }
+  if (!m) {
+    m = /(?<!\w)(?:(?:setiap|tiap|stiap|per)\s+(?:hari|pagi|siang|sore|malam)|every\s*day|daily|harian)(?!\w)/i.exec(s)
+    if (m) days = ALL_DAYS
+  }
+  if (m) cutOut(m)
+  // "setiap jam 05.30 ...": once the time is out, a "setiap" left at either end is "every day"
+  if (!m) {
+    const bare = /^(?:setiap|tiap|stiap)(?!\w)\s*|\s+(?:setiap|tiap|stiap)$/i.exec(s)
+    if (bare) {
+      days = ALL_DAYS
+      cutOut(bare)
+    }
+  }
+
+  let date = null
+  if (!days) {
+    const d = findDate(s, today)
+    if (!d) return { ok: false, error: 'when' }
+    date = d.date
+    s = cut(s, d)
+  }
+
+  const task = tidy(s.replace(/^(?:untuk|utk|agar|supaya|yaitu|yakni)\s+/i, ''))
+  if (task.length < 2) return { ok: false, error: 'task' }
+  if (task.length > 200) return { ok: false, error: 'long' }
+  return {
+    ok: true,
+    time: `${pad(hour)}:${pad(minute)}`,
+    days: date ? '' : days,
+    date,
+    task: task[0].toUpperCase() + task.slice(1),
+  }
+}
+
+// The first date a reminder goes out on, given the date and time it is now
+export function nextRun({ days, date, time }, today, nowTime) {
+  if (date) return date
+  for (let i = 0; i < 8; i++) {
+    const d = addDays(today, i)
+    if (days.includes(String(dayOfWeek(d))) && (i > 0 || toMinutes(time) > toMinutes(nowTime))) return d
+  }
+  return null
+}
+
 // ---- intents ---------------------------------------------------------------
 
 const FILLER_START = /^(?:tolong|mohon|coba|minta|bisa|please|pls|mbak|mba|bi|bik|bibi|bude|asisten)\s+/i
@@ -282,6 +396,9 @@ const INTENTS = [
   ['add', /^(?:tambah(?:kan|in)?|masukkan|masukin)(?=\s|$)/i],
   ['update', /^(?:ubah|ganti|edit|update|perbarui|koreksi|ralat|rubah)(?=\s|$)/i],
   ['delete', /^(?:hapus(?:kan)?|buang|delete|remove|hilangkan|del)(?=\s|$)/i],
+  // "jadwalkan setiap jam 05.30 ...", and "ingatkan setiap ..." which can only mean this
+  ['schedule', /^(?:jadwalkan|jadwalin|jadwal\s+baru|pengingat\s+baru|(?:ingatkan|ingetin|ingatin)\s+(?=setiap|tiap))(?=\s|$|setiap|tiap)/i],
+  ['reminders', /^(?:jadwal|jadwalku|pengingat|pengingatku)(?=\s|$)/i],
   ['search', /^(?:cari(?:kan|in)?|find|search|temukan)(?=\s|$)/i],
   ['recap', /^(?:rekap(?:an)?|ringkasan|laporan|summary)(?=\s|$)/i],
   ['list', /^(?:daftar|list|semua)(?=\s|$)/i],

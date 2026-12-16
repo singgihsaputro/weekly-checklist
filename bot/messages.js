@@ -185,6 +185,45 @@ export function monthlyRecap({ month, lists, upcoming = [], who, today, closing 
   return { text: fit(lines) }
 }
 
+// ---- reminders ---------------------------------------------------------------------
+
+export const hhmm = (t) => t.replace(':', '.')
+
+// "setiap hari", "setiap Senin, Kamis", "sekali, Kamis, 17 Desember 2026"
+export function scheduleLabel({ days, date }) {
+  if (date) return `sekali, ${longDate(date)}`
+  if (days === '0123456') return 'setiap hari'
+  if (days === '12345') return 'setiap hari kerja'
+  if (days === '06') return 'setiap akhir pekan'
+  return `setiap ${[1, 2, 3, 4, 5, 6, 0].filter((d) => days.includes(String(d))).map((d) => HARI[d]).join(', ')}`
+}
+
+// what goes out at the time: the task, and a button to say it is done
+export function reminderAlert(r) {
+  return {
+    text: [
+      `⏰ <b>Pengingat · ${hhmm(r.time)}</b>`,
+      esc(r.text),
+      `<i>${scheduleLabel(r)}${r.created_by ? ` · dijadwalkan ${esc(r.created_by)}` : ''}</i>`,
+    ].join('\n'),
+    keyboard: [[{ text: '✅ Sudah', data: `rd:${r.id}` }]],
+  }
+}
+
+export function reminderList(list, { title = '⏰ <b>Pengingat terjadwal di chat ini</b>' } = {}) {
+  if (!list.length)
+    return {
+      text: 'Belum ada pengingat terjadwal di chat ini. Contoh:\n<code>jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu</code>',
+    }
+  const lines = [title, '']
+  for (const r of list) {
+    lines.push(`⏰ <b>${hhmm(r.time)}</b> · ${scheduleLabel(r)}  <code>#${r.id}</code>`)
+    lines.push(`   ${esc(r.text)}`)
+  }
+  lines.push('', '<i>Hapus dengan: hapus jadwal &lt;nomor&gt;</i>')
+  return { text: fit(lines) }
+}
+
 // ---- help ------------------------------------------------------------------------
 
 export function help(who, { ai = false } = {}) {
@@ -220,6 +259,13 @@ export function help(who, { ai = false } = {}) {
       '• hapus yang sudah dicentang',
       '• hapus checklist belanja bulanan',
       '',
+      '<b>Pengingat berjadwal</b> ⏰',
+      '• jadwalkan setiap jam 05.30 buat teh hijau dan air cuka lemon madu',
+      '• jadwalkan setiap senin dan kamis jam 18.00 olahraga',
+      '• jadwalkan setiap hari kerja jam 07.00 absen',
+      '• jadwalkan besok jam 07.00 antar Nana les',
+      '• jadwal — daftar pengingat di chat ini · hapus jadwal 2',
+      '',
       '<b>Mencari & rekap</b>',
       '• cari beras',
       '• rekap · rekap bulan lalu · rekap november',
@@ -244,4 +290,6 @@ export const COMMANDS = [
   { command: 'daftar', description: 'Checklist bulan ini dan yang belum tuntas' },
   { command: 'cari', description: 'Cari item, misalnya /cari beras' },
   { command: 'rekap', description: 'Rekap checklist bulan ini' },
+  { command: 'jadwal', description: 'Pengingat terjadwal di chat ini' },
+  { command: 'jadwalkan', description: 'Buat pengingat, mis. /jadwalkan setiap jam 05.30 minum air' },
 ]

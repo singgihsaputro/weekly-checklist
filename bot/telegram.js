@@ -3,8 +3,8 @@
 // messages.js; this file only moves messages in and out.
 
 import { press, recapData, run } from './commands.js'
-import { COMMANDS, esc, monthlyRecap } from './messages.js'
-import { lastDayOfMonth, parseUsers } from './parse.js'
+import { COMMANDS, esc, monthlyRecap, reminderAlert } from './messages.js'
+import { dayOfWeek, lastDayOfMonth, parseUsers, toMinutes } from './parse.js'
 
 // token -> the bot's @username, from getMe; kept for as long as the Worker is warm
 const usernames = new Map()
@@ -14,9 +14,17 @@ const markup = (keyboard) =>
     ? { reply_markup: { inline_keyboard: keyboard.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } }
     : {}
 
+// A reminder still goes out up to this many minutes late (the scheduler was
+// late, or the Worker was restarting); after that its slot is skipped, not sent
+// hours afterwards.
+const REMINDER_GRACE_MIN = 45
+
 // store: bot/store.js; users: "id:Sapaan,id:Sapaan"; today: () => YYYY-MM-DD;
+// clock: () => { date: YYYY-MM-DD, time: HH:MM } in the local time zone;
 // ai: bot/ai.js, optional
-export function createBot({ store, token, api, users: spec, today, ai = null }) {
+export function createBot({ store, token, api, users: spec, today, clock, ai = null }) {
+  // without a clock: the local date from today(), and the time as UTC
+  const nowLocal = clock || (() => ({ date: today(), time: new Date().toISOString().slice(11, 16) }))
   const users = parseUsers(spec)
   // a bot token starts with the bot's own user id: "123456:ABC..."
   const botId = Number(String(token || '').split(':')[0]) || null
@@ -197,9 +205,12 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
       return
     }
 
+    const now = nowLocal()
     const ctx = {
       store,
-      today: today(),
+      today: now.date,
+      time: now.time,
+      chat: chat.id,
       who: whoIs(from),
       last: Number(await store.get(`last:${chat.id}`)) || null,
       ai,
@@ -265,6 +276,37 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     return { month: ym, results }
   }
 
+  // Called every minute by the scheduler: sends the reminders whose time has
+  // come, each once a day. { at: { date, time } } pretends it is another moment,
+  // { dry: true } only lists what would go out.
+  async function remind({ at, dry = false } = {}) {
+    if (!token) return { skipped: 'telegram is not configured' }
+    const now = at || nowLocal()
+    const dow = String(dayOfWeek(now.date))
+    const due = (await store.dueReminders(now.date, now.time)).filter(
+      (r) =>
+        (r.date ? r.date === now.date : r.days.includes(dow)) &&
+        toMinutes(now.time) - toMinutes(r.time) < REMINDER_GRACE_MIN
+    )
+    const out = { at: now, due: due.length, sent: 0, failed: 0 }
+    if (dry) return { ...out, would: due.map((r) => ({ id: r.id, chat: r.chat_id, text: r.text })) }
+
+    for (const r of due) {
+      if (!(await store.claimReminder(r.id, now.date))) continue // another run has it
+      try {
+        await send(r.chat_id, reminderAlert(r))
+        if (r.date) await store.finishReminder(r.id)
+        out.sent++
+      } catch (err) {
+        // give the claim back: the next minute tries again, until the grace runs out
+        console.error(err)
+        await store.releaseReminder(r.id, r.last_sent)
+        out.failed++
+      }
+    }
+    return out
+  }
+
   // one-off, from scripts/telegram-setup.mjs
   async function setup({ url, secret }) {
     await call('setWebhook', {
@@ -277,5 +319,5 @@ export function createBot({ store, token, api, users: spec, today, ai = null }) 
     return call('getWebhookInfo', {})
   }
 
-  return { handle, apologise, monthEnd, setup, call, configured }
+  return { handle, apologise, monthEnd, remind, setup, call, configured }
 }

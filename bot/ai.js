@@ -46,12 +46,16 @@ lihat <checklist>   lihat <tanggal>   lihat <bulan> <tahun>
 daftar   daftar belum selesai
 cari <word>
 rekap   rekap <bulan> <tahun>
+jadwalkan setiap hari jam 05.30 <what to remind of>   (a reminder at a time of day; also: setiap senin dan kamis jam 18.00 ..., setiap hari kerja jam 07.00 ..., setiap akhir pekan jam 08.00 ..., besok jam 07.00 ...)
+jadwal   (lists the reminders)
+hapus jadwal <number>
 
-Write dates as day, Indonesian month name and year, such as "21 Desember 2026". Keep the items' own words, amounts and units. A reminder ("ingetin", "jangan lupa") is a new checklist dated on the day it is for. "Ini", "tadi" or no checklist named means the current checklist in DATA.
+Write dates as day, Indonesian month name and year, such as "21 Desember 2026". Keep the items' own words, amounts and units. A request to be reminded AT A TIME OF DAY, once or repeatedly ("ingetin tiap pagi jam setengah enam minum vitamin", "ingatkan besok jam 7 antar Nana"), is a jadwalkan command: write the time as jam HH.MM ("setengah enam" is 05.30) and say when it repeats. A reminder for a day without a time ("ingetin beli kado minggu depan") is a new checklist dated on the day it is for. "Ini", "tadi" or no checklist named means the current checklist in DATA.
 
 Examples, if today were Senin, 14 Desember 2026:
 "ingetin beli kado ultah Byuna minggu depan" -> {"action": "command", "text": "catat Kado ultah Byuna 21 Desember 2026: beli kado"}
 "telurnya ga jadi, coret aja" with Belanja Bulanan current -> {"action": "command", "text": "hapus telur dari Belanja Bulanan"}
+"ingetin tiap pagi jam setengah 6 bikin teh hijau" -> {"action": "command", "text": "jadwalkan setiap hari jam 05.30 bikin teh hijau"}
 "makasih ya" -> {"action": "answer", "text": "Sama-sama, ${who}. Senang bisa membantu."}
 
 DATA
